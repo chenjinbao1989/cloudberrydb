@@ -5277,6 +5277,7 @@ create_nestloop_plan(PlannerInfo *root,
 
 			/* Set cost data */
 			cost_material(&matpath,
+						  0,
 						  inner_plan->startup_cost,
 						  inner_plan->total_cost,
 						  inner_plan->plan_rows,
@@ -6628,6 +6629,7 @@ label_sort_with_costsize(PlannerInfo *root, Sort *plan, double limit_tuples)
 	Assert(IsA(plan, Sort));
 
 	cost_sort(&sort_path, root, NIL,
+			  0,				/* a Plan contains no count of disabled nodes */
 			  lefttree->total_cost,
 			  lefttree->plan_rows,
 			  lefttree->plan_width,
@@ -7320,6 +7322,7 @@ add_sort_cost(PlannerInfo *root, Plan *input, double limit_tuples)
 	Path		sort_path;		/* dummy for result of cost_sort */
 
 	cost_sort(&sort_path, root, NIL,
+			  0,
 			  input->total_cost,
 			  input->plan_rows,
 			  input->plan_width,
@@ -7869,6 +7872,7 @@ materialize_finished_plan(PlannerInfo *root, Plan *subplan)
 
 	/* Set cost data */
 	cost_material(&matpath,
+				  0,			/* a Plan contains no count of disabled nodes */
 				  subplan->startup_cost,
 				  subplan->total_cost,
 				  subplan->plan_rows,

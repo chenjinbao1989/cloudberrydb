@@ -5063,11 +5063,8 @@ pg_hint_plan_set_rel_pathlist(PlannerInfo * root, RelOptInfo *rel,
 			{
 				Path *path = (Path *) lfirst(lcr);
 
-				if (path->startup_cost < disable_cost)
-				{
-					path->startup_cost += disable_cost;
-					path->total_cost += disable_cost;
-				}
+				if (path->disabled_nodes == 0)
+					path->disabled_nodes = 1;
 			}
 		}
 
@@ -5121,11 +5118,8 @@ pg_hint_plan_set_rel_pathlist(PlannerInfo * root, RelOptInfo *rel,
 					{
 						Path *ppath = (Path *) lfirst(l);
 
-						if (ppath->startup_cost < disable_cost)
-						{
-							ppath->startup_cost += disable_cost;
-							ppath->total_cost += disable_cost;
-						}
+						if (ppath->disabled_nodes == 0)
+							ppath->disabled_nodes = 1;
 					}
 				}
 			}

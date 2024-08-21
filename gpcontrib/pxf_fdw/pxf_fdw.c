@@ -273,6 +273,7 @@ pxfGetForeignPaths(PlannerInfo *root,
 								   NULL,	/* default pathtarget */
 #endif
 								   baserel->rows,
+								   0,		/* no disabled nodes */
 								   DEFAULT_PXF_FDW_STARTUP_COST,
 								   total_cost,
 								   NIL, /* no pathkeys */
