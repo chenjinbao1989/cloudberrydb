@@ -1450,10 +1450,13 @@ analyze ck_fake;
 select ck_join_rows('explain select * from ck_sales s join ck_fake r on s.item = r.item and s.ord = r.ord') =
        ck_join_rows('explain select * from ck_sales s join ck_returns r on s.item = r.item and s.ord = r.ord') as same_estimate;
 select count(*) from ck_sales s join ck_fake r on s.item = r.item and s.ord = r.ord;
--- The same for independent columns with many values: their combinations are
--- almost all unique, and only 103 rows match, but the estimate is 20000; about
--- 100 without the combined estimate. eqjoinsel() estimates a single column z
--- with the same combinations the same.
+-- Independent columns with many values: their combinations are almost all
+-- unique, and only 103 rows match. The combined estimate would be 20000, as
+-- eqjoinsel() estimates a single column z with the same combinations. But
+-- extended ndistinct statistics show that the columns are independent in
+-- both tables: a value of x has 10 rows, with as many values of y as 10
+-- random ones would have. So the clauses are estimated as before, at about
+-- 100 rows.
 create table ck_a1 (x int, y int, z int) distributed randomly;
 create table ck_a2 (x int, y int, z int) distributed randomly;
 insert into ck_a1 select abs(hashint4(i)) % 2000, abs(hashint4(i + 7000000)) % 2000 from generate_series(1, 20000) i;
@@ -1464,12 +1467,29 @@ create statistics ck_a1_stats (ndistinct) on x, y from ck_a1;
 create statistics ck_a2_stats (ndistinct) on x, y from ck_a2;
 analyze ck_a1;
 analyze ck_a2;
-select ck_join_rows('explain select * from ck_a1 join ck_a2 using (x, y)') > 5000 as overestimated;
-select abs(ck_join_rows('explain select * from ck_a1 join ck_a2 using (x, y)') -
-           ck_join_rows('explain select * from ck_a1 join ck_a2 using (z)')) < 500 as same_as_single_column;
-set gp_composite_key_join_selectivity = off;
 select ck_join_rows('explain select * from ck_a1 join ck_a2 using (x, y)') between 10 and 100 as close_to_actual;
+select ck_join_rows('explain select * from ck_a1 join ck_a2 using (z)') > 5000 as single_column_overestimated;
 select count(*) from ck_a1 join ck_a2 using (x, y);
+-- Without the extended statistics, the number of combinations is the product
+-- of the numbers of distinct values, which says nothing about how the columns
+-- are correlated, and the combined estimate is used.
+drop statistics ck_a1_stats, ck_a2_stats;
+analyze ck_a1;
+analyze ck_a2;
+select ck_join_rows('explain select * from ck_a1 join ck_a2 using (x, y)') > 5000 as overestimated;
+-- Nor if one side has too few rows per value to tell. With extended
+-- statistics on both, ck_sales looks independent, 3 random items per order,
+-- but ck_returns has one row per order, which could be on a key or not; the
+-- join is still estimated as on a key.
+create statistics ck_sales_stats (ndistinct) on item, ord from ck_sales;
+create statistics ck_returns_stats (ndistinct) on item, ord from ck_returns;
+analyze ck_sales;
+analyze ck_returns;
+select ck_join_rows('explain select * from ck_sales s join ck_returns r on s.item = r.item and s.ord = r.ord') between 500 and 2000 as close_to_actual;
+drop statistics ck_sales_stats, ck_returns_stats;
+analyze ck_sales;
+analyze ck_returns;
+set gp_composite_key_join_selectivity = off;
 -- A declared key tells them apart: with a primary key on ck_sales and a
 -- foreign key from ck_returns, the join is estimated from them, without
 -- gp_composite_key_join_selectivity, and ck_fake still by the product.

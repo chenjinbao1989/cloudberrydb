@@ -6006,19 +6006,22 @@ combination_ndistinct_ext(PlannerInfo *root, List *exprs, RelOptInfo *rel, doubl
  * Estimate the number of distinct combinations of 'exprs', all of relation
  * 'rel', clamped to the number of rows of 'rel'. That's the number in extended
  * ndistinct statistics on the columns, if there are any, which measure how
- * the columns are correlated in the relation; otherwise the product of their
- * numbers of distinct values, as if they were independent. Returns false if
- * any of them has no statistics.
+ * the columns are correlated in the relation, and *measured is set to true;
+ * otherwise the product of their numbers of distinct values, as if they were
+ * independent. Returns false if any of them has no statistics.
  */
 static bool
-combination_ndistinct(PlannerInfo *root, List *exprs, RelOptInfo *rel, double *result)
+combination_ndistinct(PlannerInfo *root, List *exprs, RelOptInfo *rel, double *result,
+					  bool *measured)
 {
 	double		nd = 1.0;
 	ListCell   *lc;
 
+	*measured = false;
 	if (combination_ndistinct_ext(root, exprs, rel, &nd))
 	{
 		*result = Min(nd, Max(rel->tuples, 1.0));
+		*measured = true;
 		return true;
 	}
 
@@ -6183,6 +6186,72 @@ composite_key_terms(RestrictInfo *rinfo, Relids outer_relids, Relids inner_relid
 #define COMPOSITE_KEY_MAX_RATIO 0.01
 
 /*
+ * The columns of a relation look independent if the number of their
+ * combinations per value of the column with the most values, k, is at least
+ * this power of the number expected if they were independent (see
+ * combination_looks_independent()).
+ */
+#define COMPOSITE_KEY_INDEPENDENT_RHO 0.9
+
+/*
+ * Whether the columns 'exprs' of relation 'rel', with 'nd' distinct
+ * combinations according to extended statistics, look independent of each
+ * other.
+ *
+ * Take x, the column with the most distinct values, and the others as one
+ * column y of the product of their numbers of distinct values. A value of x
+ * has r = rows / ndistinct(x) rows, and k = nd / ndistinct(x) combinations on
+ * average. If y were independent of x, its r rows would have
+ *
+ *		k_ind = ndistinct(y) * (1 - (1 - 1 / ndistinct(y))^r)
+ *
+ * distinct values of y; if y were determined by x, one. With k_ind < 2 the
+ * two can't be told apart: the rows are too few per value of x, like in a
+ * table of returns with one or two lines per order, which can be on a key as
+ * well as not. Otherwise the columns look independent if k is close to k_ind
+ * on a logarithmic scale: rho = log(k) / log(k_ind), 0 if y is determined by x
+ * and 1 if it's independent, is at least COMPOSITE_KEY_INDEPENDENT_RHO.
+ */
+static bool
+combination_looks_independent(PlannerInfo *root, List *exprs, RelOptInfo *rel,
+							  double nd)
+{
+	double		rows = Max(rel->tuples, 1.0);
+	double		nd_x = 0.0;
+	double		nd_y = 1.0;
+	double		r;
+	double		k;
+	double		k_ind;
+	ListCell   *lc;
+
+	foreach(lc, exprs)
+	{
+		VariableStatData vardata;
+		bool		isdefault;
+		double		n;
+
+		examine_variable(root, (Node *) lfirst(lc), 0, &vardata);
+		n = get_variable_numdistinct(&vardata, &isdefault);
+		ReleaseVariableStats(vardata);
+		if (isdefault)
+			return false;
+		nd_y *= n;
+		nd_x = Max(nd_x, n);
+	}
+	nd_y /= nd_x;
+	if (nd_y < 2.0)
+		return false;
+
+	r = rows / nd_x;
+	k = Max(nd / nd_x, 1.0);
+	k_ind = -nd_y * expm1(r * log1p(-1.0 / nd_y));
+	if (k_ind < 2.0)
+		return false;			/* too few rows per value to tell */
+
+	return log(k) / log(k_ind) >= COMPOSITE_KEY_INDEPENDENT_RHO;
+}
+
+/*
  * get_composite_key_join_selectivity
  *		GPDB: estimate groups of equijoin clauses between the same two base
  *		relations together, if they look like a composite key.
@@ -6224,8 +6293,10 @@ composite_key_terms(RestrictInfo *rinfo, Relids outer_relids, Relids inner_relid
  * are that much fewer, few rows would match by chance, and the join is most
  * likely on a key. Then it's never more than the selectivity of the most
  * selective clause alone. With many values, independent columns pass that
- * test too, and are overestimated as a single column of their combinations
- * would be.
+ * test too, and would be overestimated as a single column of their
+ * combinations would be. If extended ndistinct statistics on both sides show
+ * that, the clauses are also estimated as before (see
+ * combination_looks_independent()).
  *
  * The size of a join relation is estimated once, from the first pair of
  * inputs it is built from, so the clauses we see depend on the join order.
@@ -6283,6 +6354,8 @@ get_composite_key_join_selectivity(PlannerInfo *root,
 		Selectivity combined;
 		double		outer_nd;
 		double		inner_nd;
+		bool		outer_measured;
+		bool		inner_measured;
 
 		/* Find the pair of relations with the most remaining clauses */
 		foreach(lc, termlists)
@@ -6346,12 +6419,26 @@ get_composite_key_join_selectivity(PlannerInfo *root,
 
 		outer_rel = find_base_rel(root, best_outer);
 		inner_rel = find_base_rel(root, best_inner);
-		if (!combination_ndistinct(root, outer_exprs, outer_rel, &outer_nd) ||
-			!combination_ndistinct(root, inner_exprs, inner_rel, &inner_nd))
+		if (!combination_ndistinct(root, outer_exprs, outer_rel, &outer_nd,
+								   &outer_measured) ||
+			!combination_ndistinct(root, inner_exprs, inner_rel, &inner_nd,
+								   &inner_measured))
 			continue;			/* no statistics */
 		combined = 1.0 / Max(Max(outer_nd, inner_nd), 1.0);
 		if (product >= combined * COMPOSITE_KEY_MAX_RATIO)
 			continue;			/* plausible for independent columns */
+
+		/*
+		 * If extended statistics show that the columns of both relations are
+		 * independent, the combinations of each are as if chosen at random,
+		 * and the two sides have about as many in common as the product of
+		 * the selectivities says. That's the case with many values, which
+		 * the test above lets through.
+		 */
+		if (outer_measured && inner_measured &&
+			combination_looks_independent(root, outer_exprs, outer_rel, outer_nd) &&
+			combination_looks_independent(root, inner_exprs, inner_rel, inner_nd))
+			continue;
 		combined = Min(combined, minsel);
 
 		if (combined <= product)
