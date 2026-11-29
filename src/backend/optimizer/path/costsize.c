@@ -82,6 +82,7 @@
 #include "access/tsmapi.h"
 #include "catalog/pg_statistic_ext.h"
 #include "catalog/pg_type.h"
+#include "common/hashfn.h"
 #include "executor/executor.h"
 #include "executor/nodeAgg.h"
 #include "executor/nodeHash.h"
@@ -6002,13 +6003,146 @@ combination_ndistinct_ext(PlannerInfo *root, List *exprs, RelOptInfo *rel, doubl
 	return false;
 }
 
+/* GPDB: at most this many columns are combined from their hash samples */
+#define HASH_SAMPLE_MAX_COMBINED	8
+
+static int
+compare_uint64(const void *a, const void *b)
+{
+	uint64		ha = *(const uint64 *) a;
+	uint64		hb = *(const uint64 *) b;
+
+	return (ha > hb) - (ha < hb);
+}
+
+/*
+ * GPDB: Estimate the number of distinct combinations of the columns 'exprs'
+ * of relation 'rel' from the hashes of their values that ANALYZE kept in the
+ * same sampled rows (see compute_hash_sample()). Returns false if it didn't
+ * keep them for all of the columns, or for the same rows.
+ *
+ * Rows with a NULL in any of the columns are left out, as they don't join.
+ * The estimator is the one of extended ndistinct statistics.
+ */
+static bool
+combination_ndistinct_hash(PlannerInfo *root, List *exprs, RelOptInfo *rel, double *result)
+{
+	AttStatsSlot sslots[HASH_SAMPLE_MAX_COMBINED];
+	AttrNumber	attnums[HASH_SAMPLE_MAX_COMBINED];
+	int			ncols = 0;
+	int			nrows = 0;
+	bool		ok = true;
+	ListCell   *lc;
+	int			i;
+
+	if (list_length(exprs) < 2 || list_length(exprs) > HASH_SAMPLE_MAX_COMBINED)
+		return false;
+
+	foreach(lc, exprs)
+	{
+		Node	   *expr = (Node *) lfirst(lc);
+		VariableStatData vardata;
+		Var		   *var;
+
+		while (IsA(expr, RelabelType))
+			expr = (Node *) ((RelabelType *) expr)->arg;
+		if (!IsA(expr, Var) ||
+			((Var *) expr)->varno != rel->relid ||
+			((Var *) expr)->varlevelsup != 0 ||
+			((Var *) expr)->varattno <= 0)
+		{
+			ok = false;
+			break;
+		}
+		var = (Var *) expr;
+		for (i = 0; i < ncols; i++)
+			if (attnums[i] == var->varattno)
+				ok = false;
+		if (!ok)
+			break;
+
+		examine_variable(root, (Node *) var, 0, &vardata);
+		if (!HeapTupleIsValid(vardata.statsTuple) ||
+			!get_attstatsslot(&sslots[ncols], vardata.statsTuple,
+							  STATISTIC_KIND_HASH_SAMPLE, InvalidOid,
+							  ATTSTATSSLOT_NUMBERS))
+			ok = false;
+		ReleaseVariableStats(vardata);
+		if (!ok)
+			break;
+		attnums[ncols++] = var->varattno;
+
+		/* The same rows: the same checksum and number of rows */
+		if (sslots[ncols - 1].nnumbers < 3 ||
+			(ncols > 1 &&
+			 (sslots[ncols - 1].nnumbers != sslots[0].nnumbers ||
+			  sslots[ncols - 1].numbers[0] != sslots[0].numbers[0])))
+		{
+			ok = false;
+			break;
+		}
+	}
+
+	if (ok)
+	{
+		int			m = sslots[0].nnumbers - 1;
+		uint64	   *keys = palloc(m * sizeof(uint64));
+		int			d = 0;
+		int			f1 = 0;
+		int			row;
+		double		total;
+		double		nd;
+
+		for (row = 0; row < m; row++)
+		{
+			uint64		key = 0;
+
+			for (i = 0; i < ncols; i++)
+			{
+				uint32		h = (uint32) sslots[i].numbers[row + 1];
+
+				if (h == 0)
+					break;		/* NULL */
+				key = hash_combine64(key, h);
+			}
+			if (i == ncols)
+				keys[nrows++] = key;
+		}
+		if (nrows >= 2)
+		{
+			qsort(keys, nrows, sizeof(uint64), compare_uint64);
+			for (row = 0; row < nrows; row++)
+			{
+				if (row == 0 || keys[row] != keys[row - 1])
+				{
+					d++;
+					if (row + 1 == nrows || keys[row + 1] != keys[row])
+						f1++;
+				}
+			}
+
+			/* As estimate_ndistinct() in mvdistinct.c */
+			total = Max(rel->tuples * nrows / m, nrows);
+			nd = (double) nrows * d / ((double) (nrows - f1) + (double) f1 * nrows / total);
+			*result = Min(Max(nd, d), total);
+		}
+		pfree(keys);
+	}
+
+	for (i = 0; i < ncols; i++)
+		free_attstatsslot(&sslots[i]);
+	return ok && nrows >= 2;
+}
+
 /*
  * Estimate the number of distinct combinations of 'exprs', all of relation
  * 'rel', clamped to the number of rows of 'rel'. That's the number in extended
- * ndistinct statistics on the columns, if there are any, which measure how
- * the columns are correlated in the relation, and *measured is set to true;
- * otherwise the product of their numbers of distinct values, as if they were
- * independent. Returns false if any of them has no statistics.
+ * ndistinct statistics on the columns, if there are any, or for columns with
+ * many values, the number estimated from the hashes of their values ANALYZE
+ * kept; those measure how the columns are correlated in the relation, and
+ * *measured is set to true.
+ * Otherwise it's the product of their numbers of distinct values, as if they
+ * were independent. Returns false if any of them has no statistics.
  */
 static bool
 combination_ndistinct(PlannerInfo *root, List *exprs, RelOptInfo *rel, double *result,
@@ -6018,7 +6152,8 @@ combination_ndistinct(PlannerInfo *root, List *exprs, RelOptInfo *rel, double *r
 	ListCell   *lc;
 
 	*measured = false;
-	if (combination_ndistinct_ext(root, exprs, rel, &nd))
+	if (combination_ndistinct_ext(root, exprs, rel, &nd) ||
+		combination_ndistinct_hash(root, exprs, rel, &nd))
 	{
 		*result = Min(nd, Max(rel->tuples, 1.0));
 		*measured = true;
@@ -6294,9 +6429,10 @@ combination_looks_independent(PlannerInfo *root, List *exprs, RelOptInfo *rel,
  * likely on a key. Then it's never more than the selectivity of the most
  * selective clause alone. With many values, independent columns pass that
  * test too, and would be overestimated as a single column of their
- * combinations would be. If extended ndistinct statistics on both sides show
- * that, the clauses are also estimated as before (see
- * combination_looks_independent()).
+ * combinations would be. If the statistics of both sides show that, from
+ * extended ndistinct statistics or the hashes ANALYZE keeps for columns
+ * with many values, and they're not the same table, the clauses are also
+ * estimated as before (see combination_looks_independent()).
  *
  * The size of a join relation is estimated once, from the first pair of
  * inputs it is built from, so the clauses we see depend on the join order.
@@ -6429,13 +6565,17 @@ get_composite_key_join_selectivity(PlannerInfo *root,
 			continue;			/* plausible for independent columns */
 
 		/*
-		 * If extended statistics show that the columns of both relations are
+		 * If the statistics show that the columns of both relations are
 		 * independent, the combinations of each are as if chosen at random,
 		 * and the two sides have about as many in common as the product of
 		 * the selectivities says. That's the case with many values, which
-		 * the test above lets through.
+		 * the test above lets through. But not if the two are the same
+		 * table, joined to itself or to a part of itself: then they have the
+		 * same combinations, independent or not.
 		 */
 		if (outer_measured && inner_measured &&
+			planner_rt_fetch(best_outer, root)->relid !=
+			planner_rt_fetch(best_inner, root)->relid &&
 			combination_looks_independent(root, outer_exprs, outer_rel, outer_nd) &&
 			combination_looks_independent(root, inner_exprs, inner_rel, inner_nd))
 			continue;
