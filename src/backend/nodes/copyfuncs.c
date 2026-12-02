@@ -241,6 +241,7 @@ CopyPlanFields(const Plan *from, Plan *newnode)
 {
 	COPY_SCALAR_FIELD(plan_node_id);
 
+	COPY_SCALAR_FIELD(disabled_nodes);
 	COPY_SCALAR_FIELD(startup_cost);
 	COPY_SCALAR_FIELD(total_cost);
 	COPY_SCALAR_FIELD(plan_rows);
