@@ -3714,8 +3714,8 @@ from nt3 as nt3
     ) as ss2
     on ss2.id = nt3.nt2_id
 where nt3.id = 1 and ss2.b3;
-                  QUERY PLAN                  
-----------------------------------------------
+                         QUERY PLAN                         
+------------------------------------------------------------
  Gather Motion 3:1  (slice1; segments: 3)
    ->  Hash Right Join
          Hash Cond: (nt2.id = nt3.nt2_id)
@@ -3724,13 +3724,13 @@ where nt3.id = 1 and ss2.b3;
                Hash Key: 1
                ->  Nested Loop Left Join
                      Join Filter: (0 = nt2.nt1_id)
-                     ->  Index Scan using nt2_pkey on nt2
+                     ->  Seq Scan on nt2
                      ->  Result
          ->  Hash
                ->  Seq Scan on nt3
                      Filter: (id = 1)
  Optimizer: Postgres query optimizer
-(15 rows)
+(14 rows)
 
 drop function f_immutable_int4(int);
 -- test inlining when function returns composite
@@ -4063,16 +4063,16 @@ select * from
 (values (1, array[10,20]), (2, array[20,30])) as v1(v1x,v1ys)
 left join (values (1, 10), (2, 20)) as v2(v2x,v2y) on v2x = v1x
 left join unnest(v1ys) as u1(u1y) on u1y = v2y;
-                           QUERY PLAN                           
-----------------------------------------------------------------
+                         QUERY PLAN                          
+-------------------------------------------------------------
  Nested Loop Left Join
-   Join Filter: (u1.u1y = "*VALUES*_1".column2)
-   ->  Hash Left Join
-         Hash Cond: ("*VALUES*".column1 = "*VALUES*_1".column1)
-         ->  Values Scan on "*VALUES*"
+   ->  Values Scan on "*VALUES*"
+   ->  Hash Right Join
+         Hash Cond: (u1.u1y = "*VALUES*_1".column2)
+         Filter: ("*VALUES*_1".column1 = "*VALUES*".column1)
+         ->  Function Scan on unnest u1
          ->  Hash
                ->  Values Scan on "*VALUES*_1"
-   ->  Function Scan on unnest u1
  Optimizer: Postgres query optimizer
 (9 rows)
 
@@ -4252,52 +4252,49 @@ select t1.* from
   on (t1.f1 = b1.d1)
   left join int4_tbl i4
   on (i8.q2 = i4.f1);
-                                        QUERY PLAN                                        
-------------------------------------------------------------------------------------------
+                                         QUERY PLAN                                          
+---------------------------------------------------------------------------------------------
  Gather Motion 3:1  (slice1; segments: 3)
    Output: t1.f1
-   ->  Hash Left Join
+   ->  Nested Loop Left Join
          Output: t1.f1
-         Hash Cond: (i8.q2 = i4.f1)
-         ->  Nested Loop Left Join
-               Output: t1.f1, i8.q2
-               Join Filter: (t1.f1 = '***'::text)
-               ->  Seq Scan on public.text_tbl t1
-                     Output: t1.f1
-               ->  Materialize
-                     Output: i8.q2
-                     ->  Broadcast Motion 3:3  (slice2; segments: 3)
-                           Output: i8.q2
-                           ->  Hash Right Join
-                                 Output: i8.q2
-                                 Hash Cond: ((NULL::integer) = i8b1.q2)
-                                 ->  Redistribute Motion 3:3  (slice3; segments: 3)
-                                       Output: i8.q2, (NULL::integer)
-                                       Hash Key: (NULL::integer)
-                                       ->  Hash Join
-                                             Output: i8.q2, (NULL::integer)
-                                             Hash Cond: (i8.q1 = i8b2.q1)
-                                             ->  Seq Scan on public.int8_tbl i8
-                                                   Output: i8.q1, i8.q2
+         Join Filter: (t1.f1 = '***'::text)
+         ->  Seq Scan on public.text_tbl t1
+               Output: t1.f1
+         ->  Materialize
+               ->  Broadcast Motion 3:3  (slice2; segments: 3)
+                     ->  Hash Right Join
+                           Hash Cond: ((NULL::integer) = i8b1.q2)
+                           ->  Redistribute Motion 3:3  (slice3; segments: 3)
+                                 Output: (NULL::integer)
+                                 Hash Key: (NULL::integer)
+                                 ->  Hash Join
+                                       Output: (NULL::integer)
+                                       Hash Cond: (i8.q1 = i8b2.q1)
+                                       ->  Hash Right Join
+                                             Output: i8.q1
+                                             Hash Cond: (i4.f1 = i8.q2)
+                                             ->  Broadcast Motion 3:3  (slice4; segments: 3)
+                                                   Output: i4.f1
+                                                   ->  Seq Scan on public.int4_tbl i4
+                                                         Output: i4.f1
                                              ->  Hash
-                                                   Output: i8b2.q1, (NULL::integer)
-                                                   ->  Seq Scan on public.int8_tbl i8b2
-                                                         Output: i8b2.q1, NULL::integer
-                                 ->  Hash
+                                                   Output: i8.q1, i8.q2
+                                                   ->  Seq Scan on public.int8_tbl i8
+                                                         Output: i8.q1, i8.q2
+                                       ->  Hash
+                                             Output: i8b2.q1, (NULL::integer)
+                                             ->  Seq Scan on public.int8_tbl i8b2
+                                                   Output: i8b2.q1, NULL::integer
+                           ->  Hash
+                                 Output: i8b1.q2
+                                 ->  Redistribute Motion 3:3  (slice5; segments: 3)
                                        Output: i8b1.q2
-                                       ->  Redistribute Motion 3:3  (slice4; segments: 3)
+                                       Hash Key: i8b1.q2
+                                       ->  Seq Scan on public.int8_tbl i8b1
                                              Output: i8b1.q2
-                                             Hash Key: i8b1.q2
-                                             ->  Seq Scan on public.int8_tbl i8b1
-                                                   Output: i8b1.q2
-         ->  Hash
-               Output: i4.f1
-               ->  Broadcast Motion 3:3  (slice5; segments: 3)
-                     Output: i4.f1
-                     ->  Seq Scan on public.int4_tbl i4
-                           Output: i4.f1
  Optimizer: Postgres query optimizer
-(43 rows)
+(41 rows)
 
 select t1.* from
   text_tbl t1
@@ -4330,54 +4327,53 @@ select t1.* from
 ---------------------------------------------------------------------------------------------------------
  Gather Motion 3:1  (slice1; segments: 3)
    Output: t1.f1
-   ->  Hash Left Join
+   ->  Nested Loop Left Join
          Output: t1.f1
-         Hash Cond: (i8.q2 = i4.f1)
-         ->  Nested Loop Left Join
-               Output: t1.f1, i8.q2
-               Join Filter: (t1.f1 = '***'::text)
-               ->  Seq Scan on public.text_tbl t1
-                     Output: t1.f1
-               ->  Materialize
-                     Output: i8.q2
-                     ->  Broadcast Motion 3:3  (slice2; segments: 3)
-                           Output: i8.q2
-                           ->  Hash Right Join
+         Join Filter: (t1.f1 = '***'::text)
+         ->  Seq Scan on public.text_tbl t1
+               Output: t1.f1
+         ->  Materialize
+               ->  Broadcast Motion 3:3  (slice2; segments: 3)
+                     ->  Hash Left Join
+                           Hash Cond: (i8.q2 = i4.f1)
+                           ->  Redistribute Motion 3:3  (slice3; segments: 3)
                                  Output: i8.q2
-                                 Hash Cond: ((NULL::integer) = i8b1.q2)
-                                 ->  Redistribute Motion 3:3  (slice3; segments: 3)
-                                       Output: i8.q2, (NULL::integer)
-                                       Hash Key: (NULL::integer)
-                                       ->  Hash Right Join
+                                 Hash Key: i8.q2
+                                 ->  Hash Right Join
+                                       Output: i8.q2
+                                       Hash Cond: ((NULL::integer) = i8b1.q2)
+                                       ->  Redistribute Motion 3:3  (slice4; segments: 3)
                                              Output: i8.q2, (NULL::integer)
-                                             Hash Cond: (i8b2.q1 = i8.q1)
-                                             ->  Nested Loop
-                                                   Output: i8b2.q1, NULL::integer
-                                                   ->  Seq Scan on public.int8_tbl i8b2
-                                                         Output: i8b2.q1, i8b2.q2
-                                                   ->  Materialize
-                                                         ->  Broadcast Motion 3:3  (slice4; segments: 3)
+                                             Hash Key: (NULL::integer)
+                                             ->  Hash Right Join
+                                                   Output: i8.q2, (NULL::integer)
+                                                   Hash Cond: (i8b2.q1 = i8.q1)
+                                                   ->  Nested Loop
+                                                         Output: i8b2.q1, NULL::integer
+                                                         ->  Broadcast Motion 3:3  (slice5; segments: 3)
                                                                ->  Seq Scan on public.int4_tbl i4b2
-                                             ->  Hash
-                                                   Output: i8.q1, i8.q2
-                                                   ->  Seq Scan on public.int8_tbl i8
+                                                         ->  Materialize
+                                                               Output: i8b2.q1
+                                                               ->  Seq Scan on public.int8_tbl i8b2
+                                                                     Output: i8b2.q1
+                                                   ->  Hash
                                                          Output: i8.q1, i8.q2
-                                 ->  Hash
-                                       Output: i8b1.q2
-                                       ->  Redistribute Motion 3:3  (slice5; segments: 3)
+                                                         ->  Seq Scan on public.int8_tbl i8
+                                                               Output: i8.q1, i8.q2
+                                       ->  Hash
                                              Output: i8b1.q2
-                                             Hash Key: i8b1.q2
-                                             ->  Seq Scan on public.int8_tbl i8b1
+                                             ->  Redistribute Motion 3:3  (slice6; segments: 3)
                                                    Output: i8b1.q2
-         ->  Hash
-               Output: i4.f1
-               ->  Broadcast Motion 3:3  (slice6; segments: 3)
-                     Output: i4.f1
-                     ->  Seq Scan on public.int4_tbl i4
-                           Output: i4.f1
- Optimizer: Postgres query optimizer
+                                                   Hash Key: i8b1.q2
+                                                   ->  Seq Scan on public.int8_tbl i8b1
+                                                         Output: i8b1.q2
+                           ->  Hash
+                                 Output: i4.f1
+                                 ->  Seq Scan on public.int4_tbl i4
+                                       Output: i4.f1
  Settings: optimizer=off
-(49 rows)
+ Optimizer: Postgres query optimizer
+(48 rows)
 
 select t1.* from
   text_tbl t1
@@ -4411,55 +4407,53 @@ select t1.* from
 ----------------------------------------------------------------------------------------------------
  Gather Motion 3:1  (slice1; segments: 3)
    Output: t1.f1
-   ->  Hash Left Join
+   ->  Nested Loop Left Join
          Output: t1.f1
-         Hash Cond: (i8.q2 = i4.f1)
-         ->  Nested Loop Left Join
-               Output: t1.f1, i8.q2
-               Join Filter: (t1.f1 = '***'::text)
-               ->  Seq Scan on public.text_tbl t1
-                     Output: t1.f1
-               ->  Materialize
-                     Output: i8.q2
-                     ->  Broadcast Motion 3:3  (slice2; segments: 3)
-                           Output: i8.q2
-                           ->  Hash Right Join
+         Join Filter: (t1.f1 = '***'::text)
+         ->  Seq Scan on public.text_tbl t1
+               Output: t1.f1
+         ->  Materialize
+               ->  Broadcast Motion 3:3  (slice2; segments: 3)
+                     ->  Hash Left Join
+                           Hash Cond: (i8.q2 = i4.f1)
+                           ->  Redistribute Motion 3:3  (slice3; segments: 3)
                                  Output: i8.q2
-                                 Hash Cond: ((NULL::integer) = i8b1.q2)
-                                 ->  Redistribute Motion 3:3  (slice3; segments: 3)
-                                       Output: i8.q2, (NULL::integer)
-                                       Hash Key: (NULL::integer)
-                                       ->  Hash Right Join
-                                             Output: i8.q2, (NULL::integer)
-                                             Hash Cond: (i8b2.q1 = i8.q1)
-                                             ->  Hash Join
-                                                   Output: i8b2.q1, NULL::integer
-                                                   Hash Cond: (i4b2.f1 = i8b2.q1)
-                                                   ->  Seq Scan on public.int4_tbl i4b2
-                                                         Output: i4b2.f1
-                                                   ->  Hash
-                                                         Output: i8b2.q1
-                                                         ->  Seq Scan on public.int8_tbl i8b2
-                                                               Output: i8b2.q1
-                                             ->  Hash
-                                                   Output: i8.q1, i8.q2
-                                                   ->  Seq Scan on public.int8_tbl i8
-                                                         Output: i8.q1, i8.q2
-                                 ->  Hash
-                                       Output: i8b1.q2
+                                 Hash Key: i8.q2
+                                 ->  Hash Right Join
+                                       Output: i8.q2
+                                       Hash Cond: ((NULL::integer) = i8b1.q2)
                                        ->  Redistribute Motion 3:3  (slice4; segments: 3)
+                                             Output: i8.q2, (NULL::integer)
+                                             Hash Key: (NULL::integer)
+                                             ->  Hash Right Join
+                                                   Output: i8.q2, (NULL::integer)
+                                                   Hash Cond: (i8b2.q1 = i8.q1)
+                                                   ->  Hash Join
+                                                         Output: i8b2.q1, NULL::integer
+                                                         Hash Cond: (i4b2.f1 = i8b2.q1)
+                                                         ->  Seq Scan on public.int4_tbl i4b2
+                                                               Output: i4b2.f1
+                                                         ->  Hash
+                                                               Output: i8b2.q1
+                                                               ->  Seq Scan on public.int8_tbl i8b2
+                                                                     Output: i8b2.q1
+                                                   ->  Hash
+                                                         Output: i8.q1, i8.q2
+                                                         ->  Seq Scan on public.int8_tbl i8
+                                                               Output: i8.q1, i8.q2
+                                       ->  Hash
                                              Output: i8b1.q2
-                                             Hash Key: i8b1.q2
-                                             ->  Seq Scan on public.int8_tbl i8b1
+                                             ->  Redistribute Motion 3:3  (slice5; segments: 3)
                                                    Output: i8b1.q2
-         ->  Hash
-               Output: i4.f1
-               ->  Broadcast Motion 3:3  (slice5; segments: 3)
-                     Output: i4.f1
-                     ->  Seq Scan on public.int4_tbl i4
-                           Output: i4.f1
+                                                   Hash Key: i8b1.q2
+                                                   ->  Seq Scan on public.int8_tbl i8b1
+                                                         Output: i8b1.q2
+                           ->  Hash
+                                 Output: i4.f1
+                                 ->  Seq Scan on public.int4_tbl i4
+                                       Output: i4.f1
  Optimizer: Postgres query optimizer
-(50 rows)
+(49 rows)
 
 select t1.* from
   text_tbl t1
@@ -4487,8 +4481,8 @@ select * from
   on t1.f1 = 'doh!'
   left join int4_tbl i4
   on i8.q1 = i4.f1;
-                                   QUERY PLAN                                    
----------------------------------------------------------------------------------
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
  Gather Motion 3:1  (slice1; segments: 3)
    Output: t1.f1, i8.q1, i8.q2, t2.f1, i4.f1
    ->  Nested Loop Left Join
@@ -4501,6 +4495,11 @@ select * from
                      Output: i8.q1, i8.q2, i4.f1, t1.f1
                      ->  Nested Loop
                            Output: i8.q1, i8.q2, i4.f1, t1.f1
+                           ->  Broadcast Motion 1:3  (slice3; segments: 1)
+                                 Output: t1.f1
+                                 ->  Seq Scan on public.text_tbl t1
+                                       Output: t1.f1
+                                       Filter: (t1.f1 = 'doh!'::text)
                            ->  Hash Right Join
                                  Output: i8.q1, i8.q2, i4.f1
                                  Hash Cond: (i4.f1 = i8.q1)
@@ -4511,15 +4510,8 @@ select * from
                                        ->  Seq Scan on public.int8_tbl i8
                                              Output: i8.q1, i8.q2
                                              Filter: (i8.q2 = 456)
-                           ->  Materialize
-                                 Output: t1.f1
-                                 ->  Broadcast Motion 1:3  (slice3; segments: 1)
-                                       Output: t1.f1
-                                       ->  Seq Scan on public.text_tbl t1
-                                             Output: t1.f1
-                                             Filter: (t1.f1 = 'doh!'::text)
  Optimizer: Postgres query optimizer
-(30 rows)
+(29 rows)
 
 select * from
   text_tbl t1
@@ -6259,58 +6251,58 @@ select c.*,a.*,ss1.q1,ss2.q1,ss3.* from
     lateral (select q1, coalesce(ss1.x,q2) as y from int8_tbl d) ss2
   ) on c.q2 = ss2.q1,
   lateral (select * from int4_tbl i where ss2.y > f1) ss3;
-                                                     QUERY PLAN                                                      
----------------------------------------------------------------------------------------------------------------------
+                                            QUERY PLAN                                             
+---------------------------------------------------------------------------------------------------
  Gather Motion 3:1  (slice1; segments: 3)
    Output: c.q1, c.q2, a.q1, a.q2, b.q1, d.q1, i.f1
-   ->  Nested Loop
+   ->  Hash Right Join
          Output: c.q1, c.q2, a.q1, a.q2, b.q1, d.q1, i.f1
-         Join Filter: ((COALESCE((COALESCE(b.q2, (b2.f1)::bigint)), d.q2)) > i.f1)
-         ->  Broadcast Motion 3:3  (slice2; segments: 3)
-               Output: i.f1
-               ->  Seq Scan on public.int4_tbl i
-                     Output: i.f1
-         ->  Materialize
-               Output: c.q1, c.q2, a.q1, a.q2, b.q1, d.q1, (COALESCE((COALESCE(b.q2, (b2.f1)::bigint)), d.q2))
-               ->  Hash Right Join
-                     Output: c.q1, c.q2, a.q1, a.q2, b.q1, d.q1, (COALESCE((COALESCE(b.q2, (b2.f1)::bigint)), d.q2))
-                     Hash Cond: (d.q1 = c.q2)
-                     ->  Nested Loop
-                           Output: a.q1, a.q2, b.q1, d.q1, (COALESCE((COALESCE(b.q2, (b2.f1)::bigint)), d.q2))
-                           ->  Broadcast Motion 3:3  (slice3; segments: 3)
-                                 Output: a.q1, a.q2, b.q1, (COALESCE(b.q2, (b2.f1)::bigint))
-                                 ->  Hash Right Join
-                                       Output: a.q1, a.q2, b.q1, (COALESCE(b.q2, (b2.f1)::bigint))
-                                       Hash Cond: (b.q1 = a.q2)
-                                       ->  Nested Loop
-                                             Output: b.q1, COALESCE(b.q2, (b2.f1)::bigint)
-                                             Join Filter: (b.q1 < b2.f1)
-                                             ->  Seq Scan on public.int8_tbl b
-                                                   Output: b.q1, b.q2
-                                             ->  Materialize
-                                                   Output: b2.f1
-                                                   ->  Broadcast Motion 3:3  (slice4; segments: 3)
-                                                         Output: b2.f1
-                                                         ->  Seq Scan on public.int4_tbl b2
-                                                               Output: b2.f1
-                                       ->  Hash
+         Hash Cond: (d.q1 = c.q2)
+         Filter: ((COALESCE((COALESCE(b.q2, (b2.f1)::bigint)), d.q2)) > i.f1)
+         ->  Nested Loop
+               Output: a.q1, a.q2, b.q1, d.q1, (COALESCE((COALESCE(b.q2, (b2.f1)::bigint)), d.q2))
+               ->  Broadcast Motion 3:3  (slice2; segments: 3)
+                     Output: a.q1, a.q2, b.q1, (COALESCE(b.q2, (b2.f1)::bigint))
+                     ->  Hash Right Join
+                           Output: a.q1, a.q2, b.q1, (COALESCE(b.q2, (b2.f1)::bigint))
+                           Hash Cond: (b.q1 = a.q2)
+                           ->  Nested Loop
+                                 Output: b.q1, COALESCE(b.q2, (b2.f1)::bigint)
+                                 Join Filter: (b.q1 < b2.f1)
+                                 ->  Broadcast Motion 3:3  (slice3; segments: 3)
+                                       Output: b2.f1
+                                       ->  Seq Scan on public.int4_tbl b2
+                                             Output: b2.f1
+                                 ->  Materialize
+                                       Output: b.q1, b.q2
+                                       ->  Seq Scan on public.int8_tbl b
+                                             Output: b.q1, b.q2
+                           ->  Hash
+                                 Output: a.q1, a.q2
+                                 ->  Redistribute Motion 3:3  (slice4; segments: 3)
+                                       Output: a.q1, a.q2
+                                       Hash Key: a.q2
+                                       ->  Seq Scan on public.int8_tbl a
                                              Output: a.q1, a.q2
-                                             ->  Redistribute Motion 3:3  (slice5; segments: 3)
-                                                   Output: a.q1, a.q2
-                                                   Hash Key: a.q2
-                                                   ->  Seq Scan on public.int8_tbl a
-                                                         Output: a.q1, a.q2
-                           ->  Seq Scan on public.int8_tbl d
-                                 Output: d.q1, COALESCE((COALESCE(b.q2, (b2.f1)::bigint)), d.q2)
-                     ->  Hash
-                           Output: c.q1, c.q2
-                           ->  Redistribute Motion 3:3  (slice6; segments: 3)
+               ->  Seq Scan on public.int8_tbl d
+                     Output: d.q1, COALESCE((COALESCE(b.q2, (b2.f1)::bigint)), d.q2)
+         ->  Hash
+               Output: c.q1, c.q2, i.f1
+               ->  Redistribute Motion 3:3  (slice5; segments: 3)
+                     Output: c.q1, c.q2, i.f1
+                     Hash Key: c.q2
+                     ->  Nested Loop
+                           Output: c.q1, c.q2, i.f1
+                           ->  Broadcast Motion 3:3  (slice6; segments: 3)
+                                 Output: i.f1
+                                 ->  Seq Scan on public.int4_tbl i
+                                       Output: i.f1
+                           ->  Materialize
                                  Output: c.q1, c.q2
-                                 Hash Key: c.q2
                                  ->  Seq Scan on public.int8_tbl c
                                        Output: c.q1, c.q2
- Optimizer: Postgres query optimizer
  Settings: optimizer=off
+ Optimizer: Postgres query optimizer
 (50 rows)
 
 -- check processing of postponed quals (bug #9041)

@@ -1637,8 +1637,8 @@ set min_parallel_index_scan_size = 0;
 -- Parallel sort below join.
 explain (costs off) select distinct sub.unique1, stringu1
 from tenk1, lateral (select tenk1.unique1 from generate_series(1, 1000)) as sub;
-                                QUERY PLAN                                
---------------------------------------------------------------------------
+                               QUERY PLAN                               
+------------------------------------------------------------------------
  Gather Motion 3:1  (slice1; segments: 3)
    Merge Key: tenk1.unique1, tenk1.stringu1
    ->  Unique
@@ -1646,25 +1646,29 @@ from tenk1, lateral (select tenk1.unique1 from generate_series(1, 1000)) as sub;
          ->  Sort
                Sort Key: tenk1.unique1, tenk1.stringu1
                ->  Nested Loop
-                     ->  Index Scan using tenk1_unique1 on tenk1
                      ->  Function Scan on generate_series
+                     ->  Materialize
+                           ->  Bitmap Heap Scan on tenk1
+                                 ->  Bitmap Index Scan on tenk1_unique1
  Optimizer: Postgres query optimizer
-(10 rows)
+(12 rows)
 
 explain (costs off) select sub.unique1, stringu1
 from tenk1, lateral (select tenk1.unique1 from generate_series(1, 1000)) as sub
 order by 1, 2;
-                        QUERY PLAN                         
------------------------------------------------------------
+                            QUERY PLAN                            
+------------------------------------------------------------------
  Gather Motion 3:1  (slice1; segments: 3)
    Merge Key: tenk1.unique1, tenk1.stringu1
    ->  Sort
          Sort Key: tenk1.unique1, tenk1.stringu1
          ->  Nested Loop
-               ->  Index Scan using tenk1_unique1 on tenk1
                ->  Function Scan on generate_series
+               ->  Materialize
+                     ->  Bitmap Heap Scan on tenk1
+                           ->  Bitmap Index Scan on tenk1_unique1
  Optimizer: Postgres query optimizer
-(8 rows)
+(10 rows)
 
 -- Parallel sort but with expression that can be safely generated at the base rel.
 explain (costs off) select distinct sub.unique1, md5(stringu1)
@@ -1678,10 +1682,12 @@ from tenk1, lateral (select tenk1.unique1 from generate_series(1, 1000)) as sub;
          ->  Sort
                Sort Key: tenk1.unique1, (md5((tenk1.stringu1)::text)) COLLATE "C"
                ->  Nested Loop
-                     ->  Index Scan using tenk1_unique1 on tenk1
                      ->  Function Scan on generate_series
+                     ->  Materialize
+                           ->  Bitmap Heap Scan on tenk1
+                                 ->  Bitmap Index Scan on tenk1_unique1
  Optimizer: Postgres query optimizer
-(10 rows)
+(12 rows)
 
 explain (costs off) select sub.unique1, md5(stringu1)
 from tenk1, lateral (select tenk1.unique1 from generate_series(1, 1000)) as sub
@@ -1693,10 +1699,12 @@ order by 1, 2;
    ->  Sort
          Sort Key: tenk1.unique1, (md5((tenk1.stringu1)::text)) COLLATE "C"
          ->  Nested Loop
-               ->  Index Scan using tenk1_unique1 on tenk1
                ->  Function Scan on generate_series
+               ->  Materialize
+                     ->  Bitmap Heap Scan on tenk1
+                           ->  Bitmap Index Scan on tenk1_unique1
  Optimizer: Postgres query optimizer
-(8 rows)
+(10 rows)
 
 -- Parallel sort with an aggregate that can be safely generated in parallel,
 -- but we can't sort by partial aggregate values.
@@ -1739,8 +1747,9 @@ from tenk1 t, generate_series(1, 1000);
          ->  Sort
                Sort Key: t.unique1, ((SubPlan 1))
                ->  Nested Loop
-                     ->  Index Only Scan using tenk1_unique1 on tenk1 t
                      ->  Function Scan on generate_series
+                     ->  Materialize
+                           ->  Index Only Scan using tenk1_unique1 on tenk1 t
                      SubPlan 1
                        ->  Result
                              Filter: (tenk1.unique1 = t.unique1)
@@ -1748,22 +1757,23 @@ from tenk1 t, generate_series(1, 1000);
                                    ->  Broadcast Motion 3:3  (slice2; segments: 3)
                                          ->  Index Only Scan using tenk1_unique1 on tenk1
  Optimizer: Postgres query optimizer
-(16 rows)
+(17 rows)
 
 explain (costs off) select
   unique1,
   (select t.unique1 from tenk1 where tenk1.unique1 = t.unique1)
 from tenk1 t, generate_series(1, 1000)
 order by 1, 2;
-                                QUERY PLAN                                 
----------------------------------------------------------------------------
+                                     QUERY PLAN                                     
+------------------------------------------------------------------------------------
  Gather Motion 3:1  (slice1; segments: 3)
    Merge Key: t.unique1, ((SubPlan 1))
    ->  Sort
          Sort Key: t.unique1, ((SubPlan 1))
          ->  Nested Loop
-               ->  Index Only Scan using tenk1_unique1 on tenk1 t
                ->  Function Scan on generate_series
+               ->  Materialize
+                     ->  Index Only Scan using tenk1_unique1 on tenk1 t
                SubPlan 1
                  ->  Result
                        Filter: (tenk1.unique1 = t.unique1)
@@ -1771,13 +1781,13 @@ order by 1, 2;
                              ->  Broadcast Motion 3:3  (slice2; segments: 3)
                                    ->  Index Only Scan using tenk1_unique1 on tenk1
  Optimizer: Postgres query optimizer
-(14 rows)
+(15 rows)
 
 -- Parallel sort but with expression not available until the upper rel.
 explain (costs off) select distinct sub.unique1, stringu1 || random()::text
 from tenk1, lateral (select tenk1.unique1 from generate_series(1, 1000)) as sub;
-                                         QUERY PLAN                                          
----------------------------------------------------------------------------------------------
+                                            QUERY PLAN                                             
+---------------------------------------------------------------------------------------------------
  Gather Motion 3:1  (slice1; segments: 3)
    Merge Key: tenk1.unique1, (((tenk1.stringu1)::text || (random())::text))
    ->  Unique
@@ -1785,22 +1795,27 @@ from tenk1, lateral (select tenk1.unique1 from generate_series(1, 1000)) as sub;
          ->  Sort
                Sort Key: tenk1.unique1, (((tenk1.stringu1)::text || (random())::text)) COLLATE "C"
                ->  Nested Loop
-                     ->  Index Scan using tenk1_unique1 on tenk1
                      ->  Function Scan on generate_series
+                     ->  Materialize
+                           ->  Bitmap Heap Scan on tenk1
+                                 ->  Bitmap Index Scan on tenk1_unique1
  Optimizer: Postgres query optimizer
-(10 rows)
+(12 rows)
 
 explain (costs off) select sub.unique1, stringu1 || random()::text
 from tenk1, lateral (select tenk1.unique1 from generate_series(1, 1000)) as sub
 order by 1, 2;
-                                      QUERY PLAN                                       
----------------------------------------------------------------------------------------
+                                         QUERY PLAN                                          
+---------------------------------------------------------------------------------------------
  Gather Motion 3:1  (slice1; segments: 3)
    Merge Key: tenk1.unique1, (((tenk1.stringu1)::text || (random())::text))
    ->  Sort
          Sort Key: tenk1.unique1, (((tenk1.stringu1)::text || (random())::text)) COLLATE "C"
          ->  Nested Loop
-               ->  Index Scan using tenk1_unique1 on tenk1
                ->  Function Scan on generate_series
-(7 rows)
+               ->  Materialize
+                     ->  Bitmap Heap Scan on tenk1
+                           ->  Bitmap Index Scan on tenk1_unique1
+ Optimizer: Postgres query optimizer
+(10 rows)
 
