@@ -451,6 +451,47 @@ select * from csq_agg_outer o where a > (select 100 / sum(x) from csq_agg_inner 
 explain (costs off) select * from csq_agg_outer o where b = (select 100 / sum(x) from csq_agg_inner i where i.y = o.b);
 select * from csq_agg_outer o where b = (select 100 / sum(x) from csq_agg_inner i where i.y = o.b) order by 1;
 
+-- When the conjunct refers only to an outer rel other than the
+-- one the correlation refers to (the shape of TPC-H Q2 and Q17), it is
+-- evaluated on unmatched groups too. numeric comparison cannot raise an error,
+-- and the multiplication of an average of integers can't overflow, so this is
+-- converted.
+set optimizer = off;
+create table csq_agg_outer2(k int, q numeric) distributed by (k);
+insert into csq_agg_outer2 values (1, 1), (2, 100), (3, 0);
+analyze csq_agg_outer2;
+explain (costs off) select o.a, o2.q from csq_agg_outer o, csq_agg_outer2 o2 where o2.k = o.b and o2.q < (select 0.2 * avg(x) from csq_agg_inner i where i.y = o.b);
+select o.a, o2.q from csq_agg_outer o, csq_agg_outer2 o2 where o2.k = o.b and o2.q < (select 0.2 * avg(x) from csq_agg_inner i where i.y = o.b) order by 1;
+-- but numeric division can: 100 / sum(x) must not be evaluated for b = 5
+explain (costs off) select o.a, o2.q from csq_agg_outer o, csq_agg_outer2 o2 where o2.k = o.b and o2.q < (select 100 / sum(x)::numeric from csq_agg_inner i where i.y = o.b);
+select o.a, o2.q from csq_agg_outer o, csq_agg_outer2 o2 where o2.k = o.b and o2.q < (select 100 / sum(x)::numeric from csq_agg_inner i where i.y = o.b) order by 1;
+drop table csq_agg_outer2;
+-- Nor must numeric arithmetic that can overflow: the group of y = 99 matches
+-- no outer row. Without a declared precision, x can be that large.
+create table csq_num_outer(b int) distributed by (b);
+create table csq_num_inner(y int, x numeric, p numeric(7,2)) distributed by (y);
+insert into csq_num_outer select generate_series(1, 20);
+insert into csq_num_inner values (1, 1, 1), (2, 2, 2), (99, 9e131071, 99);
+analyze csq_num_outer;
+analyze csq_num_inner;
+select count(*) from csq_num_outer o where 1 > (select sum(x) * 10 from csq_num_inner i where i.y = o.b);
+select count(*) from csq_num_outer o where 1 > (select max(x) + 9e131071 from csq_num_inner i where i.y = o.b);
+select count(*) from csq_num_outer o where 1 > (select -min(x) - 9e131071 from csq_num_inner i where i.y = o.b);
+-- nor may it be evaluated at plan time, on the value for empty input
+create table csq_num_empty(b int) distributed by (b);
+select count(*) from csq_num_empty o where 1 > (select count(*) + 9e131071 + 9e131071 from csq_num_inner i where i.y = o.b);
+drop table csq_num_empty;
+-- nor a cast to a precision that is too small
+select count(*) from csq_num_outer o where 1 > (select sum(x)::numeric(7,2) from csq_num_inner i where i.y = o.b);
+-- With a declared precision it can't overflow, unless a constant is too large
+explain (costs off) select * from csq_num_outer o where 1 > (select 1.3 * avg(p) from csq_num_inner i where i.y = o.b);
+select * from csq_num_outer o where 2 > (select 1.3 * avg(p) from csq_num_inner i where i.y = o.b);
+explain (costs off) select * from csq_num_outer o where 1 > (select sum(p) * 1e130000 from csq_num_inner i where i.y = o.b);
+-- Comparing any numeric is fine
+explain (costs off) select * from csq_num_outer o where 1 > (select -sum(x) from csq_num_inner i where i.y = o.b);
+drop table csq_num_outer, csq_num_inner;
+reset optimizer;
+
 drop table csq_agg_outer;
 drop table csq_agg_inner;
 

@@ -33,7 +33,9 @@
 #include "parser/parsetree.h"	/* rt_fetch() */
 #include "rewrite/rewriteManip.h"
 #include "utils/builtins.h"	/* TextDatumGetCString() */
+#include "utils/fmgroids.h"
 #include "utils/lsyscache.h"	/* get_op_btree_interpretation() */
+#include "utils/numeric.h"
 #include "utils/syscache.h"
 #include "cdb/cdbsubselect.h"	/* me */
 #include "lib/stringinfo.h"
@@ -718,17 +720,218 @@ replace_aggrefs_with_empty_values_mutator(Node *node, bool *failed)
 								   (void *) failed);
 }
 
-static bool
-func_is_not_leakproof_checker(Oid func_id, void *context)
+/*
+ * numeric can't store more than 131072 digits before the decimal point. Stay
+ * a bit below that, so that rounding doesn't matter.
+ */
+#define NUMERIC_SAFE_INT_DIGITS		131000
+
+/* Most digits before the decimal point of a numeric with a typmod */
+#define NUMERIC_TYPMOD_INT_DIGITS	(NUMERIC_MAX_PRECISION - NUMERIC_MIN_SCALE)
+
+/* Digits of an int8, and so of the number of rows of a group */
+#define INT8_DIGITS					19
+
+/*
+ * How many digits can the numeric expression 'node' have before the decimal
+ * point? Returns -1 if we don't know a limit, or it's more than
+ * NUMERIC_SAFE_INT_DIGITS. The limits needn't be tight.
+ *
+ * A column with a declared precision has one, and so have aggregates over it,
+ * as a group has less than 2^63 rows. A numeric without a precision has none:
+ * its values can be close to the limit of the format, and any arithmetic on
+ * them can overflow.
+ */
+static int
+numeric_max_int_digits(Node *node)
 {
-	return !get_func_leakproof(func_id);
+	List	   *args;
+	Oid			funcid;
+	int			left;
+	int			right = 0;
+	int			result;
+
+	if (node == NULL || exprType(node) != NUMERICOID)
+		return -1;
+
+	/*
+	 * The value itself, for a constant: a constant's typmod needn't be set.
+	 * The text of NaN and infinity is shorter than any limit, and arithmetic
+	 * on them doesn't fail.
+	 */
+	if (IsA(node, Const))
+	{
+		char	   *str;
+
+		if (((Const *) node)->constisnull)
+			return 0;
+		str = DatumGetCString(DirectFunctionCall1(numeric_out,
+												  ((Const *) node)->constvalue));
+		result = strcspn(str, ".");
+		pfree(str);
+		return result <= NUMERIC_SAFE_INT_DIGITS ? result : -1;
+	}
+
+	if (exprTypmod(node) >= (int32) VARHDRSZ)
+		return NUMERIC_TYPMOD_INT_DIGITS;
+
+	switch (nodeTag(node))
+	{
+		case T_RelabelType:
+			return numeric_max_int_digits((Node *) ((RelabelType *) node)->arg);
+
+		case T_Aggref:
+			{
+				Aggref	   *aggref = (Aggref *) node;
+				Node	   *arg;
+
+				switch (aggref->aggfnoid)
+				{
+					case F_SUM_INT8:
+						return INT8_DIGITS + INT8_DIGITS;
+					case F_AVG_INT2:
+					case F_AVG_INT4:
+					case F_AVG_INT8:
+						return INT8_DIGITS + 1;
+					case F_SUM_NUMERIC:
+					case F_AVG_NUMERIC:
+					case F_MIN_NUMERIC:
+					case F_MAX_NUMERIC:
+						break;
+					default:
+						return -1;
+				}
+				if (list_length(aggref->args) != 1)
+					return -1;
+				arg = (Node *) linitial_node(TargetEntry, aggref->args)->expr;
+				left = numeric_max_int_digits(arg);
+				if (left < 0)
+					return -1;
+				/* the sum's limit will do for the others, too */
+				result = left + INT8_DIGITS;
+				return result <= NUMERIC_SAFE_INT_DIGITS ? result : -1;
+			}
+
+		case T_OpExpr:
+			funcid = ((OpExpr *) node)->opfuncid;
+			if (!OidIsValid(funcid))
+				funcid = get_opcode(((OpExpr *) node)->opno);
+			args = ((OpExpr *) node)->args;
+			break;
+
+		case T_FuncExpr:
+			funcid = ((FuncExpr *) node)->funcid;
+			args = ((FuncExpr *) node)->args;
+			break;
+
+		default:
+			return -1;
+	}
+
+	switch (funcid)
+	{
+		case F_NUMERIC_INT2:
+		case F_NUMERIC_INT4:
+		case F_NUMERIC_INT8:
+			return INT8_DIGITS;
+		case F_NUMERIC_UMINUS:
+		case F_NUMERIC_UPLUS:
+		case F_NUMERIC_ABS:
+		case F_ABS_NUMERIC:
+			return numeric_max_int_digits(linitial(args));
+		case F_NUMERIC_ADD:
+		case F_NUMERIC_SUB:
+		case F_NUMERIC_MUL:
+			break;
+		default:
+			return -1;
+	}
+
+	left = numeric_max_int_digits(linitial(args));
+	if (left >= 0)
+		right = numeric_max_int_digits(lsecond(args));
+	if (left < 0 || right < 0)
+		return -1;
+	result = funcid == F_NUMERIC_MUL ? left + right : Max(left, right) + 1;
+
+	return result <= NUMERIC_SAFE_INT_DIGITS ? result : -1;
+}
+
+/*
+ * Could the function raise an error that depends on its arguments? Leakproof
+ * functions promise not to. The numeric functions listed here can't either,
+ * even though they're not marked leakproof: comparisons, changes of the sign
+ * and casts from the integer types never fail.
+ *
+ * Division (division by zero) and the float types (overflow to infinity
+ * raises an error) are deliberately not on the list. Neither are numeric
+ * addition, subtraction and multiplication, which can overflow; see
+ * node_functions_can_fail().
+ */
+static bool
+func_can_fail_checker(Oid func_id, void *context)
+{
+	switch (func_id)
+	{
+		case F_NUMERIC_EQ:
+		case F_NUMERIC_NE:
+		case F_NUMERIC_LT:
+		case F_NUMERIC_LE:
+		case F_NUMERIC_GT:
+		case F_NUMERIC_GE:
+		case F_NUMERIC_UMINUS:
+		case F_NUMERIC_UPLUS:
+		case F_NUMERIC_ABS:
+		case F_ABS_NUMERIC:
+		case F_NUMERIC_INT2:
+		case F_NUMERIC_INT4:
+		case F_NUMERIC_INT8:
+			return false;
+		default:
+			return !get_func_leakproof(func_id);
+	}
+}
+
+/*
+ * Could a function that 'node' itself calls, not those in its arguments,
+ * raise an error that depends on its arguments?
+ *
+ * numeric addition, subtraction and multiplication can't if the limits of
+ * their arguments show that the result fits (see numeric_max_int_digits()).
+ * That's the case for a correlated aggregate subquery over columns with a
+ * declared precision, such as in TPC-H Q2 and Q17. If it weren't pulled up, it
+ * would be executed once per outer row.
+ */
+static bool
+node_functions_can_fail(Node *node)
+{
+	Oid			funcid = InvalidOid;
+
+	if (!check_functions_in_node(node, func_can_fail_checker, NULL))
+		return false;
+
+	if (IsA(node, OpExpr))
+		funcid = ((OpExpr *) node)->opfuncid;
+	else if (IsA(node, FuncExpr))
+		funcid = ((FuncExpr *) node)->funcid;
+
+	/*
+	 * Only these: a limit of the result doesn't mean that other functions
+	 * can't fail, e.g. a cast to numeric(7,2) fails if the value doesn't fit.
+	 */
+	if (funcid == F_NUMERIC_ADD ||
+		funcid == F_NUMERIC_SUB ||
+		funcid == F_NUMERIC_MUL)
+		return numeric_max_int_digits(node) < 0;
+
+	return true;
 }
 
 /*
  * Can 'node' be safely constant-folded at plan time? We only allow constants
- * and a few simple node types, and all functions must be leakproof. Leakproof
- * functions promise not to throw errors that depend on their arguments, so
- * evaluating them on the subquery's empty-input value cannot raise an error
+ * and a few simple node types, and functions that cannot raise an error that
+ * depends on their arguments (see node_functions_can_fail()), so evaluating
+ * them on the subquery's empty-input value cannot raise an error
  * (think 100 / count(*)) that the original query might never have raised.
  */
 static bool
@@ -747,7 +950,7 @@ contains_unsafe_to_fold_walker(Node *node, void *context)
 			break;
 		case T_OpExpr:
 		case T_FuncExpr:
-			if (check_functions_in_node(node, func_is_not_leakproof_checker, NULL))
+			if (node_functions_can_fail(node))
 				return true;
 			break;
 		default:
@@ -874,9 +1077,8 @@ tlexpr_has_unmovable_walker(Node *node, bool *has_aggs)
  * inputs? Aggrefs are treated as opaque inputs: the aggregates themselves
  * are computed by the derived table either way.
  *
- * Only a few simple node types are allowed, and all functions must be
- * leakproof (leakproof functions promise not to throw errors that depend on
- * their arguments).
+ * Only a few simple node types are allowed, and no functions that can raise
+ * an error that depends on their arguments (see node_functions_can_fail()).
  */
 static bool
 contains_unsafe_to_eval_walker(Node *node, void *context)
@@ -906,7 +1108,7 @@ contains_unsafe_to_eval_walker(Node *node, void *context)
 		case T_DistinctExpr:
 		case T_NullIfExpr:
 		case T_ScalarArrayOpExpr:
-			if (check_functions_in_node(node, func_is_not_leakproof_checker, NULL))
+			if (node_functions_can_fail(node))
 				return true;
 			break;
 		default:
