@@ -1528,6 +1528,19 @@ create statistics ck_returns_stats (ndistinct) on item, ord from ck_returns;
 analyze ck_sales;
 analyze ck_returns;
 select ck_join_rows('explain select * from ck_sales s join ck_returns r on s.item = r.item and s.ord = r.ord') between 500 and 2000 as close_to_actual;
+-- Nor with slightly more than two rows per value, like the returns of orders
+-- of many lines: 2.5 of the 12 lines of each order here.
+create table ck_sales2 (item int, ord int, v int) distributed by (ord);
+create table ck_returns2 (item int, ord int, v int) distributed by (ord);
+insert into ck_sales2 select i % 6000, i / 12, i from generate_series(0, 35999) i;
+insert into ck_returns2 select item, ord, v from ck_sales2 where v % 12 < 2 or v % 24 = 2;
+create statistics ck_sales2_stats (ndistinct) on item, ord from ck_sales2;
+create statistics ck_returns2_stats (ndistinct) on item, ord from ck_returns2;
+analyze ck_sales2;
+analyze ck_returns2;
+select ck_join_rows('explain select * from ck_sales2 s join ck_returns2 r on s.item = r.item and s.ord = r.ord') between 1250 and 5000 as close_to_actual;
+select count(*) from ck_sales2 s join ck_returns2 r on s.item = r.item and s.ord = r.ord;
+drop table ck_sales2, ck_returns2;
 drop statistics ck_sales_stats, ck_returns_stats;
 analyze ck_sales;
 analyze ck_returns;

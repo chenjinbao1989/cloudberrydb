@@ -6424,6 +6424,12 @@ composite_key_terms(RestrictInfo *rinfo, Relids outer_relids, Relids inner_relid
 #define COMPOSITE_KEY_INDEPENDENT_RHO 0.9
 
 /*
+ * With fewer combinations expected per value of that column than this, if the
+ * columns were independent, they can't be told from a key.
+ */
+#define COMPOSITE_KEY_MIN_COMBINATIONS 3.0
+
+/*
  * Whether the columns 'exprs' of relation 'rel', with 'nd' distinct
  * combinations according to extended statistics, look independent of each
  * other.
@@ -6435,12 +6441,13 @@ composite_key_terms(RestrictInfo *rinfo, Relids outer_relids, Relids inner_relid
  *
  *		k_ind = ndistinct(y) * (1 - (1 - 1 / ndistinct(y))^r)
  *
- * distinct values of y; if y were determined by x, one. With k_ind < 2 the
- * two can't be told apart: the rows are too few per value of x, like in a
- * table of returns with one or two lines per order, which can be on a key as
- * well as not. Otherwise the columns look independent if k is close to k_ind
- * on a logarithmic scale: rho = log(k) / log(k_ind), 0 if y is determined by x
- * and 1 if it's independent, is at least COMPOSITE_KEY_INDEPENDENT_RHO.
+ * distinct values of y; if y were determined by x, one. With k_ind less than
+ * COMPOSITE_KEY_MIN_COMBINATIONS the two can't be told apart: the rows are too
+ * few per value of x, like in a table of returns with about two lines per
+ * order, which can be on a key as well as not. Otherwise the columns look
+ * independent if k is close to k_ind on a logarithmic scale:
+ * rho = log(k) / log(k_ind), 0 if y is determined by x and 1 if it's
+ * independent, is at least COMPOSITE_KEY_INDEPENDENT_RHO.
  */
 static bool
 combination_looks_independent(PlannerInfo *root, List *exprs, RelOptInfo *rel,
@@ -6475,7 +6482,7 @@ combination_looks_independent(PlannerInfo *root, List *exprs, RelOptInfo *rel,
 	r = rows / nd_x;
 	k = Max(nd / nd_x, 1.0);
 	k_ind = -nd_y * expm1(r * log1p(-1.0 / nd_y));
-	if (k_ind < 2.0)
+	if (k_ind < COMPOSITE_KEY_MIN_COMBINATIONS)
 		return false;			/* too few rows per value to tell */
 
 	return log(k) / log(k_ind) >= COMPOSITE_KEY_INDEPENDENT_RHO;
