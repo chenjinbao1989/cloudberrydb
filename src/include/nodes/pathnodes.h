@@ -724,6 +724,14 @@ typedef struct CtePlanInfo
 	 * set_cte_pathlist()).
 	 */
 	List	   *ordered_paths;
+
+	/*
+	 * GPDB: if the quals of the references were combined and pushed down into
+	 * 'subroot', the query level of those references, else NULL. A reference
+	 * in another level must not share the CTE then, as it could need rows that
+	 * were filtered out (see combine_cte_ref_quals()).
+	 */
+	PlannerInfo *combined_quals_root;
 } CtePlanInfo;
 
 /*
