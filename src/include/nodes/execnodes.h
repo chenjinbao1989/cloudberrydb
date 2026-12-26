@@ -1368,6 +1368,7 @@ typedef struct ResultState
 	ExprState  *resconstantqual;
 	bool		rs_done;		/* are we done? */
 	bool		rs_checkqual;	/* do we need to check the qual? */
+	bool		expect_rescan;	/* GPDB: might it be rescanned? */
 
 	struct CdbHash *hashFilter;
 } ResultState;

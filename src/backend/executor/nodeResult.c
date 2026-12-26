@@ -96,6 +96,19 @@ ExecResult(PlanState *pstate)
 		if (!qualResult)
 		{
 			node->rs_done = true;
+
+			/*
+			 * GPDB: we won't read anything from the outer plan. Tell it, as
+			 * there can be a Shared Scan in it. If its rows are computed in
+			 * another slice, that waits for all readers, forever if we don't
+			 * notify it. If they are computed here, that has to be done now,
+			 * for the readers in other slices; when the plan is shut down, it's
+			 * too late, as the interconnect is gone. Use 'force', as a
+			 * Material in between would ignore it otherwise.
+			 */
+			if (outerPlanState(node) != NULL && !node->expect_rescan)
+				ExecSquelchNode(outerPlanState(node), true);
+
 			return NULL;
 		}
 	}
@@ -275,6 +288,8 @@ ExecInitResult(Result *node, EState *estate, int eflags)
 	 * initialize child nodes
 	 */
 	outerPlanState(resstate) = ExecInitNode(outerPlan(node), estate, eflags);
+
+	resstate->expect_rescan = ((eflags & EXEC_FLAG_REWIND) != 0);
 
 	/*
 	 * we don't use inner plan
