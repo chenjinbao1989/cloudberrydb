@@ -2372,6 +2372,174 @@ select * from union_ctas_result order by name;
 
 drop table union_ctas_t1, union_ctas_t2, union_ctas_result;
 --
+-- INTERSECT and EXCEPT remove duplicates from their arguments before
+-- redistributing them, if that is expected to remove most of the rows.
+--
+create table setop_dup1(a int, b int, c int) distributed by (c);
+create table setop_dup2(a bigint, b int, c int) distributed by (c);
+insert into setop_dup1 select i % 5, i % 7, i from generate_series(1, 10000) i;
+insert into setop_dup2 select i % 4, i % 7, i from generate_series(1, 10000) i;
+insert into setop_dup1 select null, null, i from generate_series(1, 100) i;
+insert into setop_dup2 select null, null, i from generate_series(1, 100) i;
+analyze setop_dup1;
+analyze setop_dup2;
+set optimizer = off;
+explain (costs off)
+select a, b from setop_dup1 intersect select a, b from setop_dup2;
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Gather Motion 3:1  (slice1; segments: 3)
+   ->  HashSetOp Intersect
+         ->  Append
+               ->  Redistribute Motion 3:3  (slice2; segments: 3)
+                     Hash Key: setop_dup2.a, setop_dup2.b
+                     ->  Streaming HashAggregate
+                           Group Key: setop_dup2.a, setop_dup2.b
+                           ->  Seq Scan on setop_dup2
+               ->  Redistribute Motion 3:3  (slice3; segments: 3)
+                     Hash Key: (("*SELECT* 1".a)::bigint), "*SELECT* 1".b
+                     ->  Streaming HashAggregate
+                           Group Key: ("*SELECT* 1".a)::bigint, "*SELECT* 1".b
+                           ->  Subquery Scan on "*SELECT* 1"
+                                 ->  Seq Scan on setop_dup1
+ Optimizer: Postgres query optimizer
+(15 rows)
+
+select count(*), sum(a), sum(b), count(a) from (
+  select a, b from setop_dup1 intersect select a, b from setop_dup2) s;
+ count | sum | sum | count 
+-------+-----+-----+-------
+    29 |  42 |  84 |    28
+(1 row)
+
+-- the row that's in only one of them stays
+explain (costs off)
+select a from setop_dup1 except select a from setop_dup2;
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Gather Motion 3:1  (slice1; segments: 3)
+   ->  HashSetOp Except
+         ->  Append
+               ->  Redistribute Motion 3:3  (slice2; segments: 3)
+                     Hash Key: (("*SELECT* 1".a)::bigint)
+                     ->  Streaming HashAggregate
+                           Group Key: ("*SELECT* 1".a)::bigint
+                           ->  Subquery Scan on "*SELECT* 1"
+                                 ->  Seq Scan on setop_dup1
+               ->  Redistribute Motion 3:3  (slice3; segments: 3)
+                     Hash Key: setop_dup2.a
+                     ->  Streaming HashAggregate
+                           Group Key: setop_dup2.a
+                           ->  Seq Scan on setop_dup2
+ Optimizer: Postgres query optimizer
+(15 rows)
+
+select a from setop_dup1 except select a from setop_dup2;
+ a 
+---
+ 4
+(1 row)
+
+-- nested
+select a from setop_dup1 intersect (select a from setop_dup2 except select b from setop_dup1 where b > 2)
+order by 1;
+ a 
+---
+ 0
+ 1
+ 2
+  
+(4 rows)
+
+-- not with ALL, where the number of duplicates matters
+explain (costs off)
+select a from setop_dup1 intersect all select a from setop_dup2;
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Gather Motion 3:1  (slice1; segments: 3)
+   ->  HashSetOp Intersect All
+         ->  Append
+               ->  Redistribute Motion 3:3  (slice2; segments: 3)
+                     Hash Key: "*SELECT* 2".a
+                     ->  Subquery Scan on "*SELECT* 2"
+                           ->  Seq Scan on setop_dup2
+               ->  Redistribute Motion 3:3  (slice3; segments: 3)
+                     Hash Key: (("*SELECT* 1".a)::bigint)
+                     ->  Subquery Scan on "*SELECT* 1"
+                           ->  Seq Scan on setop_dup1
+ Optimizer: Postgres query optimizer
+(12 rows)
+
+select a, count(*) from (
+  select a from setop_dup1 intersect all select a from setop_dup2) s
+group by a order by a;
+ a | count 
+---+-------
+ 0 |  2000
+ 1 |  2000
+ 2 |  2000
+ 3 |  2000
+   |   100
+(5 rows)
+
+-- nor for the argument that has few duplicates
+explain (costs off)
+select c from setop_dup1 intersect select a from setop_dup2;
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Gather Motion 3:1  (slice1; segments: 3)
+   ->  HashSetOp Intersect
+         ->  Append
+               ->  Redistribute Motion 3:3  (slice2; segments: 3)
+                     Hash Key: setop_dup2.a
+                     ->  Streaming HashAggregate
+                           Group Key: setop_dup2.a
+                           ->  Seq Scan on setop_dup2
+               ->  Redistribute Motion 3:3  (slice3; segments: 3)
+                     Hash Key: (("*SELECT* 1".c)::bigint)
+                     ->  Subquery Scan on "*SELECT* 1"
+                           ->  Seq Scan on setop_dup1
+ Optimizer: Postgres query optimizer
+(13 rows)
+
+select c from setop_dup1 intersect select a from setop_dup2 order by 1;
+ c 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+-- nor without gp_enable_preunique
+set gp_enable_preunique = off;
+explain (costs off)
+select a from setop_dup1 except select a from setop_dup2;
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Gather Motion 3:1  (slice1; segments: 3)
+   ->  HashSetOp Except
+         ->  Append
+               ->  Redistribute Motion 3:3  (slice2; segments: 3)
+                     Hash Key: (("*SELECT* 1".a)::bigint)
+                     ->  Subquery Scan on "*SELECT* 1"
+                           ->  Seq Scan on setop_dup1
+               ->  Redistribute Motion 3:3  (slice3; segments: 3)
+                     Hash Key: "*SELECT* 2".a
+                     ->  Subquery Scan on "*SELECT* 2"
+                           ->  Seq Scan on setop_dup2
+ Optimizer: Postgres query optimizer
+(12 rows)
+
+select a from setop_dup1 except select a from setop_dup2;
+ a 
+---
+ 4
+(1 row)
+
+reset gp_enable_preunique;
+reset optimizer;
+drop table setop_dup1, setop_dup2;
+--
 -- Clean up
 --
 DROP TABLE IF EXISTS T_a1 CASCADE;

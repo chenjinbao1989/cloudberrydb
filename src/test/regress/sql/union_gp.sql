@@ -745,6 +745,49 @@ select * from union_ctas_result order by name;
 drop table union_ctas_t1, union_ctas_t2, union_ctas_result;
 
 --
+-- INTERSECT and EXCEPT remove duplicates from their arguments before
+-- redistributing them, if that is expected to remove most of the rows.
+--
+create table setop_dup1(a int, b int, c int) distributed by (c);
+create table setop_dup2(a bigint, b int, c int) distributed by (c);
+insert into setop_dup1 select i % 5, i % 7, i from generate_series(1, 10000) i;
+insert into setop_dup2 select i % 4, i % 7, i from generate_series(1, 10000) i;
+insert into setop_dup1 select null, null, i from generate_series(1, 100) i;
+insert into setop_dup2 select null, null, i from generate_series(1, 100) i;
+analyze setop_dup1;
+analyze setop_dup2;
+set optimizer = off;
+explain (costs off)
+select a, b from setop_dup1 intersect select a, b from setop_dup2;
+select count(*), sum(a), sum(b), count(a) from (
+  select a, b from setop_dup1 intersect select a, b from setop_dup2) s;
+-- the row that's in only one of them stays
+explain (costs off)
+select a from setop_dup1 except select a from setop_dup2;
+select a from setop_dup1 except select a from setop_dup2;
+-- nested
+select a from setop_dup1 intersect (select a from setop_dup2 except select b from setop_dup1 where b > 2)
+order by 1;
+-- not with ALL, where the number of duplicates matters
+explain (costs off)
+select a from setop_dup1 intersect all select a from setop_dup2;
+select a, count(*) from (
+  select a from setop_dup1 intersect all select a from setop_dup2) s
+group by a order by a;
+-- nor for the argument that has few duplicates
+explain (costs off)
+select c from setop_dup1 intersect select a from setop_dup2;
+select c from setop_dup1 intersect select a from setop_dup2 order by 1;
+-- nor without gp_enable_preunique
+set gp_enable_preunique = off;
+explain (costs off)
+select a from setop_dup1 except select a from setop_dup2;
+select a from setop_dup1 except select a from setop_dup2;
+reset gp_enable_preunique;
+reset optimizer;
+drop table setop_dup1, setop_dup2;
+
+--
 -- Clean up
 --
 DROP TABLE IF EXISTS T_a1 CASCADE;

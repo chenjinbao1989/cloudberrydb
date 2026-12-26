@@ -39,6 +39,7 @@
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/cost.h"
+#include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
 #include "optimizer/planmain.h"
@@ -47,6 +48,7 @@
 #include "optimizer/tlist.h"
 #include "parser/parse_coerce.h"
 #include "parser/parsetree.h"
+#include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/selfuncs.h"
@@ -71,6 +73,9 @@ static RelOptInfo *generate_recursion_path(SetOperationStmt *setOp,
 static RelOptInfo *generate_union_paths(SetOperationStmt *op, PlannerInfo *root,
 										List *refnames_tlist,
 										List **pTargetList);
+static void preunique_setop_arguments(PlannerInfo *root, SetOperationStmt *op,
+									  List *pathlist, List *tlist_list,
+									  double dFirstGroups, double dSecondGroups);
 static RelOptInfo *generate_nonunion_paths(SetOperationStmt *op, PlannerInfo *root,
 										   List *refnames_tlist,
 										   List **pTargetList);
@@ -779,6 +784,94 @@ generate_union_paths(SetOperationStmt *op, PlannerInfo *root,
 }
 
 /*
+ * GPDB: remove duplicates from the arguments of an INTERSECT or EXCEPT within
+ * each segment, before they are redistributed, if that looks cheaper.
+ *
+ * Without ALL, it doesn't matter how often a row occurs in an argument. The
+ * SetOp node still has to cope with duplicates, as the same row can come from
+ * several segments, so one stage is enough here, and it can be a streaming
+ * HashAggregate, which passes rows on rather than spilling when out of memory.
+ *
+ * This replaces the paths in 'pathlist'. It must be called before
+ * adjust_setop_arguments() adds the Motions. The numbers of groups are per
+ * segment, like the paths' numbers of rows.
+ */
+static void
+preunique_setop_arguments(PlannerInfo *root, SetOperationStmt *op,
+						  List *pathlist, List *tlist_list,
+						  double dFirstGroups, double dSecondGroups)
+{
+	ListCell   *lcp;
+	ListCell   *lct;
+
+	if (!gp_enable_preunique || !enable_hashagg ||
+		!grouping_is_hashable(op->groupClauses))
+		return;
+
+	forboth(lcp, pathlist, lct, tlist_list)
+	{
+		Path	   *path = (Path *) lfirst(lcp);
+		List	   *tlist = (List *) lfirst(lct);
+		double		dNumGroups = (lcp == list_head(pathlist)) ?
+			dFirstGroups : dSecondGroups;
+		int			numGroupCols = list_length(op->groupClauses);
+		Path	   *unique_path;
+		List	   *plain;
+		List	   *preunique;
+		Path	   *plain_path;
+		Path	   *preunique_path;
+
+		if (!CdbPathLocus_IsPartitioned(path->locus))
+			continue;
+
+		/*
+		 * Do it only if it's expected to remove most of the rows. Without
+		 * better statistics, estimate_num_groups() takes a tenth of a table's
+		 * rows as the number of distinct values of several columns, also if
+		 * they are unique, and then the HashAggregate is just overhead.
+		 */
+		dNumGroups = clamp_row_est(Min(dNumGroups, path->rows));
+		if (dNumGroups >= path->rows * 0.1)
+			continue;
+
+		unique_path = (Path *)
+			create_agg_path(root,
+							path->parent,
+							path,
+							create_pathtarget(root, tlist),
+							AGG_HASHED,
+							AGGSPLIT_SIMPLE,
+							gp_use_streaming_hashagg,
+							generate_setop_grouplist(op, tlist),
+							NIL,
+							NULL,
+							dNumGroups);
+
+		/* Compare them with their Motions, which is where it can save */
+		plain = list_make1(path);
+		adjust_setop_arguments(root, plain, list_make1(tlist),
+							   PSETOP_PARALLEL_PARTITIONED);
+		plain_path = (Path *) linitial(plain);
+		preunique = list_make1(unique_path);
+		adjust_setop_arguments(root, preunique, list_make1(tlist),
+							   PSETOP_PARALLEL_PARTITIONED);
+		preunique_path = (Path *) linitial(preunique);
+
+		/* Already distributed as needed? */
+		if (plain_path == path)
+			continue;
+
+		/* The SetOp compares the columns of each row it gets, too */
+		if (preunique_path->disabled_nodes <= plain_path->disabled_nodes &&
+			preunique_path->total_cost +
+			cpu_operator_cost * numGroupCols * preunique_path->rows <
+			plain_path->total_cost +
+			cpu_operator_cost * numGroupCols * plain_path->rows)
+			lfirst(lcp) = unique_path;
+	}
+}
+
+/*
  * Generate paths for an INTERSECT, INTERSECT ALL, EXCEPT, or EXCEPT ALL node
  */
 static RelOptInfo *
@@ -861,6 +954,10 @@ generate_nonunion_paths(SetOperationStmt *op, PlannerInfo *root,
 	if ( Gp_role == GP_ROLE_DISPATCH )
 	{
 		optype = choose_setop_type(pathlist,tlist_list);
+		if (optype == PSETOP_PARALLEL_PARTITIONED && !op->all)
+			preunique_setop_arguments(root, op, pathlist, tlist_list,
+									  firstFlag == 0 ? dLeftGroups : dRightGroups,
+									  firstFlag == 0 ? dRightGroups : dLeftGroups);
 		adjust_setop_arguments(root, pathlist, tlist_list, optype);
 	}
 	else if ( Gp_role == GP_ROLE_UTILITY 
