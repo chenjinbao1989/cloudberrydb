@@ -42,9 +42,11 @@ reset statement_mem;
 create table cost_agg_t3 (a int, b int, c int) distributed by (a);
 insert into cost_agg_t3 select i, i, i % 20000 from generate_series(1, 400000) i;
 analyze cost_agg_t3;
+set optimizer = off;
 set work_mem = '512kB';
 explain (costs off) select c, sum(b) from cost_agg_t3 group by c;
 reset work_mem;
+reset optimizer;
 drop table cost_agg_t3;
 
 -- The following case is to test GUC gp_eager_two_phase_agg for planner
@@ -93,3 +95,26 @@ CREATE TABLE a_reptable (a int) DISTRIBUTED REPLICATED;
 CREATE TABLE b_reptable (b int) DISTRIBUTED REPLICATED;
 EXPLAIN INSERT INTO a_reptable(a) SELECT my_unsafe_avg(b) FROM b_reptable;
 EXPLAIN INSERT INTO a_reptable(a) SELECT my_safe_avg(b) FROM b_reptable;
+
+-- If the grouping columns determine the distribution key of the input, all
+-- rows of a group are on the same segment. The planner must take that into
+-- account when it estimates how much the first stage reduces the rows.
+set optimizer = off;
+create table agg_customers (id int, name text) distributed by (id);
+create table agg_orders (custid int, item int, amount int) distributed by (custid);
+insert into agg_customers select i, 'customer ' || i from generate_series(1, 10000) i;
+insert into agg_orders select i % 10000 + 1, i % 15000, i from generate_series(1, 30000) i;
+analyze agg_customers;
+analyze agg_orders;
+-- two stages
+explain (costs off)
+select c.name, sum(o.amount) from agg_customers c join agg_orders o on c.id = o.custid group by c.name;
+explain (costs off)
+select distinct c.name from agg_customers c join agg_orders o on c.id = o.custid;
+-- one stage, because the rows of an item can be on different segments
+explain (costs off)
+select o.item, sum(o.amount) from agg_customers c join agg_orders o on c.id = o.custid group by o.item;
+select count(*), sum(s) from (
+  select c.name, sum(o.amount) as s from agg_customers c join agg_orders o on c.id = o.custid group by c.name) x;
+drop table agg_customers, agg_orders;
+reset optimizer;

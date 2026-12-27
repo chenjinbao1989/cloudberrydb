@@ -46,6 +46,8 @@
 
 #include "postgres.h"
 
+#include <math.h>
+
 #include "access/htup_details.h"
 #include "catalog/pg_type.h"
 #include "cdb/cdbgroup.h"
@@ -67,6 +69,7 @@
 #include "optimizer/tlist.h"
 #include "parser/parse_clause.h"
 #include "parser/parse_oper.h"
+#include "parser/parsetree.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/selfuncs.h"
@@ -165,6 +168,10 @@ typedef struct
 	double		 dNumDistinctGroups;	/* # of distinct combinations of GROUP BY and DISTINCT exprs */
 
 } cdb_multi_dqas_info;
+
+static double estimate_first_stage_num_groups(PlannerInfo *root,
+											  cdb_agg_planning_context *ctx,
+											  Path *path);
 
 static void create_two_stage_paths(PlannerInfo *root, cdb_agg_planning_context *ctx,
 								   RelOptInfo *input_rel, RelOptInfo *output_rel, List *partial_pathlist);
@@ -811,9 +818,7 @@ create_two_stage_paths(PlannerInfo *root, cdb_agg_planning_context *ctx,
 
 			if (ctx->is_distinct && ctx->can_hash)
 			{
-				double dNumGroups = estimate_num_groups_on_segment(ctx->dNumGroupsTotal,
-																	path->rows,
-																	path->locus);
+				double dNumGroups = estimate_first_stage_num_groups(root, ctx, path);
 
 				path = (Path *) create_agg_path(root,
 											  ctx->partial_rel,
@@ -1145,8 +1150,7 @@ add_first_stage_group_agg_path(PlannerInfo *root,
 									 ctx->groupClause,
 									 NIL,
 									 ctx->agg_partial_costs,
-									 estimate_num_groups_on_segment(ctx->dNumGroupsTotal,
-																	path->rows, path->locus)),
+									 estimate_first_stage_num_groups(root, ctx, path)),
 				 root);
 	}
 	else
@@ -1282,6 +1286,101 @@ add_second_stage_group_agg_path(PlannerInfo *root,
 }
 
 /*
+ * Estimate the number of groups on each segment in the first stage of a
+ * multi-stage aggregation of 'path'.
+ *
+ * estimate_num_groups_on_segment() assumes that the rows of a group are spread
+ * randomly over the segments.  But if the input is distributed by a column that
+ * the grouping columns determine, or nearly so, the rows of a group are all on
+ * the same segment, or on few of them.  For example, when customers are joined
+ * with their orders on the customer's key, and grouped by the customer's name
+ * and address, but not by the key.
+ *
+ * So look for a limit of the number of values that the distribution key has
+ * within a group.  If the key and a grouping column are in the same table, it
+ * can't be more than the number of rows of that table for each value of the
+ * grouping column.  Only that many values, not all rows of the group, are
+ * spread randomly.
+ */
+static double
+estimate_first_stage_num_groups(PlannerInfo *root,
+								cdb_agg_planning_context *ctx,
+								Path *path)
+{
+	double		numGroups = ctx->dNumGroupsTotal;
+	double		numsegments = CdbPathLocus_NumSegments(path->locus);
+	double		numKeysPerGroup = 1.0;
+	double		numRowsPerGroup;
+	List	   *group_exprs;
+	ListCell   *lc;
+
+	if (!CdbPathLocus_IsHashed(path->locus) || ctx->groupingSets)
+		return estimate_num_groups_on_segment(numGroups, path->rows,
+											  path->locus);
+
+	group_exprs = get_tlist_exprs(ctx->group_tles, false);
+
+	foreach(lc, path->locus.distkey)
+	{
+		DistributionKey *dk = lfirst_node(DistributionKey, lc);
+		EquivalenceClass *ec = (EquivalenceClass *) linitial(dk->dk_eclasses);
+		double		limit = -1.0;
+		ListCell   *lc2;
+
+		if (CdbEquivClassIsConstant(ec))
+			continue;
+
+		foreach(lc2, ec->ec_members)
+		{
+			EquivalenceMember *em = (EquivalenceMember *) lfirst(lc2);
+			Var		   *keyvar = (Var *) strip_implicit_coercions((Node *) em->em_expr);
+			RelOptInfo *rel;
+			ListCell   *lc3;
+
+			if (em->em_is_child || !IsA(keyvar, Var) || keyvar->varlevelsup != 0 ||
+				!bms_is_member(keyvar->varno, path->parent->relids))
+				continue;
+
+			/* the number of tuples of a partitioned table isn't reliable */
+			rel = find_base_rel(root, keyvar->varno);
+			if (planner_rt_fetch(keyvar->varno, root)->inh || rel->tuples < 1)
+				continue;
+
+			foreach(lc3, group_exprs)
+			{
+				Node	   *expr = strip_implicit_coercions((Node *) lfirst(lc3));
+				VariableStatData vardata;
+				double		ndistinct;
+				bool		isdefault;
+
+				if (!IsA(expr, Var) || ((Var *) expr)->varlevelsup != 0 ||
+					((Var *) expr)->varno != keyvar->varno)
+					continue;
+
+				examine_variable(root, expr, 0, &vardata);
+				ndistinct = get_variable_numdistinct(&vardata, &isdefault);
+				ReleaseVariableStats(vardata);
+				if (isdefault)
+					continue;
+
+				if (limit < 0 || rel->tuples / ndistinct < limit)
+					limit = Max(rel->tuples / ndistinct, 1.0);
+			}
+		}
+
+		if (limit < 0)
+			return estimate_num_groups_on_segment(numGroups, path->rows,
+												  path->locus);
+		numKeysPerGroup *= limit;
+	}
+
+	numRowsPerGroup = path->rows * numsegments / numGroups;
+	return clamp_row_est((1 - pow((numsegments - 1) / numsegments,
+								  Min(numKeysPerGroup, numRowsPerGroup))) *
+						 numGroups);
+}
+
+/*
  * Create a partially aggregated path from given input 'path' by hashing.
  */
 static void
@@ -1293,8 +1392,7 @@ add_first_stage_hash_agg_path(PlannerInfo *root,
 	Path       *first_stage_agg_path = NULL;
 	double		dNumGroups;
 
-	dNumGroups = estimate_num_groups_on_segment(ctx->dNumGroupsTotal,
-												path->rows, path->locus);
+	dNumGroups = estimate_first_stage_num_groups(root, ctx, path);
 
 
 	if (parse->groupingSets && ctx->new_rollups)
@@ -1519,8 +1617,7 @@ static void add_single_mixed_dqa_hash_agg_path(PlannerInfo *root,
 									ctx->groupClause,
 									NIL,
 									ctx->agg_partial_costs, /* FIXME */
-									estimate_num_groups_on_segment(ctx->dNumGroupsTotal,
-																   path->rows, path->locus));
+									estimate_first_stage_num_groups(root, ctx, path));
 
 	CdbPathLocus_MakeSingleQE(&singleQE_locus, getgpsegmentCount());
 	path = cdbpath_create_motion_path(root, path, NIL, false, singleQE_locus);
@@ -2876,6 +2973,5 @@ static void add_first_stage_group_agg_partial_path(PlannerInfo *root,
 								 ctx->groupClause,
 								 NIL,
 								 ctx->agg_partial_costs,
-								 estimate_num_groups_on_segment(ctx->dNumGroupsTotal,
-																path->rows, path->locus)));
+								 estimate_first_stage_num_groups(root, ctx, path)));
 }
