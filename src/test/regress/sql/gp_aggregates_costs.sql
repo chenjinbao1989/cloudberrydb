@@ -34,6 +34,19 @@ drop table cost_agg_t1;
 drop table cost_agg_t2;
 reset statement_mem;
 
+-- A streaming HashAggregate never spills: when its hash table is full, it sends
+-- the partial groups to the next stage. So the planner shouldn't charge for disk
+-- I/O in the first stage. Here, the groups don't fit in memory in the first
+-- stage, but the two-stage plan is still much cheaper, because it redistributes
+-- only about 60000 rows instead of 400000.
+create table cost_agg_t3 (a int, b int, c int) distributed by (a);
+insert into cost_agg_t3 select i, i, i % 20000 from generate_series(1, 400000) i;
+analyze cost_agg_t3;
+set work_mem = '512kB';
+explain (costs off) select c, sum(b) from cost_agg_t3 group by c;
+reset work_mem;
+drop table cost_agg_t3;
+
 -- The following case is to test GUC gp_eager_two_phase_agg for planner
 -- When it is set true, planner will choose two stage agg.
 create table t_planner_force_multi_stage(a int, b int) distributed randomly;

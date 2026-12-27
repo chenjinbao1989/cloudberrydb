@@ -167,7 +167,8 @@ extern void cost_agg(Path *path, PlannerInfo *root,
 					 List *quals,
 					 int input_disabled_nodes,
 					 Cost input_startup_cost, Cost input_total_cost,
-					 double input_tuples, double input_width);
+					 double input_tuples, double input_width,
+					 bool streaming);
 extern void cost_windowagg(Path *path, PlannerInfo *root,
 						   List *windowFuncs, int numPartCols, int numOrderCols,
 						   int input_disabled_nodes,

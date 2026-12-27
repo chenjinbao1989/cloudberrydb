@@ -2706,7 +2706,8 @@ create_unique_path(PlannerInfo *root, RelOptInfo *rel, Path *subpath,
 					 subpath->startup_cost,
 					 subpath->total_cost,
 					 (rel->rows / numsegments),
-					 subpath->pathtarget->width);
+					 subpath->pathtarget->width,
+					 false);
 	}
 
 	if (sjinfo->semi_can_btree && sjinfo->semi_can_hash)
@@ -2988,8 +2989,8 @@ create_unique_rowid_path(PlannerInfo *root,
 					 subpath->startup_cost,
 					 subpath->total_cost,
 					 (rel->rows / numsegments),
-					 false /* streaming */
-				);
+					 0,	/* input_width */
+					 false);
 	}
 
 	if (all_btree && all_hash)
@@ -5299,7 +5300,8 @@ create_agg_path(PlannerInfo *root,
 			 qual,
 			 subpath->disabled_nodes,
 			 subpath->startup_cost, subpath->total_cost,
-			 subpath->rows, subpath->pathtarget->width);
+			 subpath->rows, subpath->pathtarget->width,
+			 streaming);
 
 	/* add tlist eval cost for each output row */
 	pathnode->path.startup_cost += target->cost.startup;
@@ -5608,7 +5610,8 @@ create_groupingsets_path(PlannerInfo *root,
 					 subpath->startup_cost,
 					 subpath->total_cost,
 					 subpath->rows,
-					 subpath->pathtarget->width);
+					 subpath->pathtarget->width,
+					 false);
 			is_first = false;
 			if (!rollup->is_hashed)
 				is_first_sort = false;
@@ -5634,7 +5637,8 @@ create_groupingsets_path(PlannerInfo *root,
 						 having_qual,
 						 0, 0.0, 0.0,
 						 subpath->rows,
-						 subpath->pathtarget->width);
+						 subpath->pathtarget->width,
+						 false);
 				if (!rollup->is_hashed)
 					is_first_sort = false;
 			}
@@ -5663,7 +5667,8 @@ create_groupingsets_path(PlannerInfo *root,
 						 sort_path.startup_cost,
 						 sort_path.total_cost,
 						 sort_path.rows,
-						 subpath->pathtarget->width);
+						 subpath->pathtarget->width,
+						 false);
 			}
 
 			pathnode->path.disabled_nodes += agg_path.disabled_nodes;

@@ -2874,7 +2874,8 @@ cost_agg(Path *path, PlannerInfo *root,
 		 List *quals,
 		 int disabled_nodes,
 		 Cost input_startup_cost, Cost input_total_cost,
-		 double input_tuples, double input_width)
+		 double input_tuples, double input_width,
+		 bool streaming)
 {
 	double		output_tuples;
 	Cost		startup_cost;
@@ -3006,6 +3007,14 @@ cost_agg(Path *path, PlannerInfo *root,
 
 		nbatches = Max((numGroups * hashentrysize) / mem_limit,
 					   numGroups / ngroups_limit);
+
+		/*
+		 * GPDB: A streaming HashAggregate never spills.  When its hash table
+		 * is full it sends the partial groups to the next stage and starts
+		 * over with an empty table, so there is no I/O to charge for.
+		 */
+		if (streaming)
+			nbatches = 1.0;
 
 		nbatches = Max(ceil(nbatches), 1.0);
 		num_partitions = Max(num_partitions, 2);

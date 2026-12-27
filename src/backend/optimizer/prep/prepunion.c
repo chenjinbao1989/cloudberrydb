@@ -1276,7 +1276,8 @@ choose_hashed_setop(PlannerInfo *root, List *groupClauses,
 			 NIL,
 			 input_path->disabled_nodes,
 			 input_path->startup_cost, input_path->total_cost,
-			 input_path->rows, input_path->pathtarget->width);
+			 input_path->rows, input_path->pathtarget->width,
+			 false);
 
 	/*
 	 * Now for the sorted case.  Note that the input is *always* unsorted,
