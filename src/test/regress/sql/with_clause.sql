@@ -732,6 +732,32 @@ with c as (select a, b from cte_auto)
 (select ntile(2) over () r from c limit 1)
 union all
 (select ntile(2) over () r from c limit 1);
+-- an ORDER BY of a constant needs no Sort, so the LIMIT stops the scan early:
+-- inlined
+explain (costs off)
+with c as (select a, b from cte_auto)
+(select a from c order by (1+1) limit 1)
+union all
+(select a from c order by (1+1) limit 1);
+-- the same in a window
+explain (costs off)
+with c as (select a, b from cte_auto)
+(select row_number() over (order by (1+1)) r from c limit 1)
+union all
+(select row_number() over (order by (1+1)) r from c limit 1);
+-- but not for lag(), which keeps the default frame: its end is the last peer
+-- of the current row, and here all the rows are peers: shared
+explain (costs off)
+with c as (select a, b from cte_auto)
+(select lag(a) over (order by (1+1)) r from c limit 1)
+union all
+(select lag(a) over (order by (1+1)) r from c limit 1);
+-- and a DISTINCT of a constant reads all the rows: shared
+explain (costs off)
+with c as (select a, b from cte_auto)
+(select distinct 1+1 from c limit 1)
+union all
+(select distinct 1+1 from c limit 1);
 -- a shared CTE in a shared CTE: c1 is shared in the plan of c2, which is
 -- shared too
 explain (costs off)

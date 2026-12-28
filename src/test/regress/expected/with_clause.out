@@ -3284,6 +3284,120 @@ union all
  Optimizer: Postgres query optimizer
 (13 rows)
 
+-- an ORDER BY of a constant needs no Sort, so the LIMIT stops the scan early:
+-- inlined
+explain (costs off)
+with c as (select a, b from cte_auto)
+(select a from c order by (1+1) limit 1)
+union all
+(select a from c order by (1+1) limit 1);
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Append
+   ->  Subquery Scan on "*SELECT* 1_1"
+         ->  Limit
+               ->  Gather Motion 3:1  (slice1; segments: 3)
+                     ->  Limit
+                           ->  Subquery Scan on c
+                                 ->  Seq Scan on cte_auto
+   ->  Subquery Scan on "*SELECT* 2"
+         ->  Limit
+               ->  Gather Motion 3:1  (slice2; segments: 3)
+                     ->  Limit
+                           ->  Subquery Scan on c_1
+                                 ->  Seq Scan on cte_auto cte_auto_1
+ Optimizer: Postgres query optimizer
+(14 rows)
+
+-- the same in a window
+explain (costs off)
+with c as (select a, b from cte_auto)
+(select row_number() over (order by (1+1)) r from c limit 1)
+union all
+(select row_number() over (order by (1+1)) r from c limit 1);
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Append
+   ->  Subquery Scan on "*SELECT* 1_1"
+         ->  Limit
+               ->  WindowAgg
+                     Order By: 2
+                     ->  Gather Motion 3:1  (slice1; segments: 3)
+                           ->  Subquery Scan on c
+                                 ->  Seq Scan on cte_auto
+   ->  Subquery Scan on "*SELECT* 2"
+         ->  Limit
+               ->  WindowAgg
+                     Order By: 2
+                     ->  Gather Motion 3:1  (slice2; segments: 3)
+                           ->  Subquery Scan on c_1
+                                 ->  Seq Scan on cte_auto cte_auto_1
+ Optimizer: Postgres query optimizer
+(16 rows)
+
+-- but not for lag(), which keeps the default frame: its end is the last peer
+-- of the current row, and here all the rows are peers: shared
+explain (costs off)
+with c as (select a, b from cte_auto)
+(select lag(a) over (order by (1+1)) r from c limit 1)
+union all
+(select lag(a) over (order by (1+1)) r from c limit 1);
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Append
+   ->  Subquery Scan on "*SELECT* 1_1"
+         ->  Limit
+               ->  WindowAgg
+                     Order By: 2
+                     ->  Gather Motion 3:1  (slice1; segments: 3)
+                           ->  Subquery Scan on c
+                                 ->  Shared Scan (share slice:id 1:0)
+                                       ->  Seq Scan on cte_auto
+   ->  Subquery Scan on "*SELECT* 2"
+         ->  Limit
+               ->  WindowAgg
+                     Order By: 2
+                     ->  Gather Motion 3:1  (slice2; segments: 3)
+                           ->  Subquery Scan on c_1
+                                 ->  Shared Scan (share slice:id 2:0)
+ Optimizer: Postgres query optimizer
+(17 rows)
+
+-- and a DISTINCT of a constant reads all the rows: shared
+explain (costs off)
+with c as (select a, b from cte_auto)
+(select distinct 1+1 from c limit 1)
+union all
+(select distinct 1+1 from c limit 1);
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Append
+   ->  Limit
+         ->  Gather Motion 3:1  (slice1; segments: 3)
+               ->  Limit
+                     ->  GroupAggregate
+                           Group Key: 2
+                           ->  Redistribute Motion 3:3  (slice2; segments: 3)
+                                 Hash Key: 2
+                                 ->  GroupAggregate
+                                       Group Key: 2
+                                       ->  Subquery Scan on c
+                                             ->  Shared Scan (share slice:id 2:0)
+                                                   ->  Seq Scan on cte_auto
+   ->  Limit
+         ->  Gather Motion 3:1  (slice3; segments: 3)
+               ->  Limit
+                     ->  GroupAggregate
+                           Group Key: 2
+                           ->  Redistribute Motion 3:3  (slice4; segments: 3)
+                                 Hash Key: 2
+                                 ->  GroupAggregate
+                                       Group Key: 2
+                                       ->  Subquery Scan on c_1
+                                             ->  Shared Scan (share slice:id 4:0)
+ Optimizer: Postgres query optimizer
+(25 rows)
+
 -- a shared CTE in a shared CTE: c1 is shared in the plan of c2, which is
 -- shared too
 explain (costs off)

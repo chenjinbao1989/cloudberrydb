@@ -3381,25 +3381,39 @@ typedef enum QueryStop
 								 * order */
 } QueryStop;
 
+typedef struct
+{
+	PlannerInfo *root;
+	bool		needs_order;	/* does any of them need its input grouped or
+								 * ordered? */
+} window_func_context;
+
 /*
  * Does a window function in this expression need all the rows of the query
- * before it can return its first result?
+ * before it can return its first result? If none does, context->needs_order
+ * tells whether any of them needs its input in some order.
  *
  * One with a PARTITION BY needs those of a partition at most. Without it, all
  * the rows are one partition, and it depends on the function, and for an
  * aggregate or last_value() on where the frame ends: without an ORDER BY, all
  * the rows are peers, so the default frame has all of them. row_number() and
  * the like only look at the rows around the current one, or before it.
+ *
+ * An ORDER BY of constants only needs no order. Neither does a PARTITION BY of
+ * constants, but its rows are redistributed to one segment, and all of them
+ * are read, so don't treat it as one that needs no order.
  */
 static bool
-window_func_reads_all_walker(Node *node, PlannerInfo *root)
+window_func_reads_all_walker(Node *node, window_func_context *context)
 {
 	if (node == NULL)
 		return false;
 	if (IsA(node, WindowFunc))
 	{
+		PlannerInfo *root = context->root;
 		WindowFunc *wfunc = (WindowFunc *) node;
 		WindowClause *wc = NULL;
+		List	   *order_pathkeys;
 		ListCell   *lc;
 
 		foreach(lc, root->parse->windowClause)
@@ -3414,7 +3428,24 @@ window_func_reads_all_walker(Node *node, PlannerInfo *root)
 
 		/* window functions can't be nested, so no need to look below */
 		if (wc->partitionClause != NIL)
+		{
+			context->needs_order = true;
 			return false;
+		}
+		order_pathkeys = make_pathkeys_for_sortclauses(root, wc->orderClause,
+													   root->processed_tlist);
+		if (order_pathkeys != NIL)
+			context->needs_order = true;
+
+		/*
+		 * With an ORDER BY and a RANGE or GROUPS frame, the executor looks
+		 * for the last peer of the current row, for any function. If the
+		 * ORDER BY has only constants, that's the last row.
+		 */
+		if (wc->orderClause != NIL && order_pathkeys == NIL &&
+			!(wc->frameOptions & (FRAMEOPTION_ROWS |
+								  FRAMEOPTION_END_UNBOUNDED_FOLLOWING)))
+			return true;
 
 		switch (wfunc->winfnoid)
 		{
@@ -3445,7 +3476,7 @@ window_func_reads_all_walker(Node *node, PlannerInfo *root)
 			!(wc->frameOptions & FRAMEOPTION_ROWS);
 	}
 	return expression_tree_walker(node, window_func_reads_all_walker,
-								  (void *) root);
+								  (void *) context);
 }
 
 /*
@@ -3459,7 +3490,11 @@ window_func_reads_all_walker(Node *node, PlannerInfo *root)
  * count(*), the rows are sorted once more after the grouping, which needs
  * them all.
  *
- * Window functions over an empty OVER () need no order at all, but some of
+ * An ORDER BY of constants only, e.g. ORDER BY (1 + 1), has no pathkeys and
+ * needs no Sort, so it doesn't keep the query from stopping early. That's not
+ * so for GROUP BY and DISTINCT: they read all the rows of the one group.
+ *
+ * Window functions over an empty OVER () need no order either, but some of
  * them, e.g. count(*), need all the rows for their first result.
  */
 static QueryStop
@@ -3476,19 +3511,16 @@ query_can_stop_early(PlannerInfo *root)
 		return QUERY_READS_ALL;
 	if (parse->hasWindowFuncs)
 	{
-		ListCell   *lc;
+		window_func_context context;
 
-		if (window_func_reads_all_walker((Node *) root->processed_tlist, root))
+		context.root = root;
+		context.needs_order = false;
+		if (window_func_reads_all_walker((Node *) root->processed_tlist,
+										 &context))
 			return QUERY_READS_ALL;
-		foreach(lc, parse->windowClause)
-		{
-			WindowClause *wc = lfirst_node(WindowClause, lc);
-
-			if (wc->partitionClause != NIL || wc->orderClause != NIL)
-				window_order = true;
-		}
+		window_order = context.needs_order;
 	}
-	if (parse->sortClause == NIL && parse->groupClause == NIL &&
+	if (root->sort_pathkeys == NIL && parse->groupClause == NIL &&
 		parse->groupingSets == NIL && parse->distinctClause == NIL &&
 		!window_order)
 		return QUERY_CAN_STOP;
