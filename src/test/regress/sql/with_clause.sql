@@ -699,6 +699,39 @@ with c as (select id from cte_ordered order by id)
 union all
 (select id, count(*) from c group by id order by count(*), id limit 1);
 drop table cte_ordered;
+-- row_number() over an empty OVER () needs no order, so the LIMIT stops the
+-- scan early: inlined
+explain (costs off)
+with c as (select a, b from cte_auto)
+(select row_number() over () r from c limit 1)
+union all
+(select row_number() over () r from c limit 1);
+with c as (select a, b from cte_auto)
+(select row_number() over () r from c limit 1)
+union all
+(select row_number() over () r from c limit 1);
+-- so does an aggregate with a frame that ends at the current row
+explain (costs off)
+with c as (select a, b from cte_auto)
+(select count(*) over (rows unbounded preceding) r from c limit 1)
+union all
+(select count(*) over (rows unbounded preceding) r from c limit 1);
+-- but with the default frame it needs all the rows: shared
+explain (costs off)
+with c as (select a, b from cte_auto)
+(select count(*) over () r from c limit 1)
+union all
+(select count(*) over () r from c limit 1);
+with c as (select a, b from cte_auto)
+(select count(*) over () r from c limit 1)
+union all
+(select count(*) over () r from c limit 1);
+-- and so does ntile(), which counts them
+explain (costs off)
+with c as (select a, b from cte_auto)
+(select ntile(2) over () r from c limit 1)
+union all
+(select ntile(2) over () r from c limit 1);
 -- a shared CTE in a shared CTE: c1 is shared in the plan of c2, which is
 -- shared too
 explain (costs off)
@@ -740,6 +773,20 @@ select o.a, s.v from cte_outer o, lateral (
     select v from c2 union all select v from c2) ss) s
 order by 1, 2;
 drop table cte_outer;
+-- CTEs that each read the previous one twice: looking for outer references in
+-- them must not take exponential time
+set statement_timeout = '10s';
+do $$
+begin
+  execute (
+    select 'explain with c0 as materialized (select a, b from cte_auto)'
+      || string_agg(format(', c%s as materialized (select x.a, y.b from c%s x join c%s y using (a))',
+                           i, i - 1, i - 1), '' order by i)
+      || ', z as (select a, b from c26) select count(*) from z p join z q using (a)'
+    from generate_series(1, 26) i);
+end
+$$;
+reset statement_timeout;
 reset gp_cte_sharing_auto;
 reset gp_cte_sharing;
 reset optimizer;

@@ -3182,6 +3182,117 @@ union all
 (21 rows)
 
 drop table cte_ordered;
+-- row_number() over an empty OVER () needs no order, so the LIMIT stops the
+-- scan early: inlined
+explain (costs off)
+with c as (select a, b from cte_auto)
+(select row_number() over () r from c limit 1)
+union all
+(select row_number() over () r from c limit 1);
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Append
+   ->  Limit
+         ->  WindowAgg
+               ->  Gather Motion 3:1  (slice1; segments: 3)
+                     ->  Subquery Scan on c
+                           ->  Seq Scan on cte_auto
+   ->  Limit
+         ->  WindowAgg
+               ->  Gather Motion 3:1  (slice2; segments: 3)
+                     ->  Subquery Scan on c_1
+                           ->  Seq Scan on cte_auto cte_auto_1
+ Optimizer: Postgres query optimizer
+(12 rows)
+
+with c as (select a, b from cte_auto)
+(select row_number() over () r from c limit 1)
+union all
+(select row_number() over () r from c limit 1);
+ r 
+---
+ 1
+ 1
+(2 rows)
+
+-- so does an aggregate with a frame that ends at the current row
+explain (costs off)
+with c as (select a, b from cte_auto)
+(select count(*) over (rows unbounded preceding) r from c limit 1)
+union all
+(select count(*) over (rows unbounded preceding) r from c limit 1);
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Append
+   ->  Limit
+         ->  WindowAgg
+               ->  Gather Motion 3:1  (slice1; segments: 3)
+                     ->  Subquery Scan on c
+                           ->  Seq Scan on cte_auto
+   ->  Limit
+         ->  WindowAgg
+               ->  Gather Motion 3:1  (slice2; segments: 3)
+                     ->  Subquery Scan on c_1
+                           ->  Seq Scan on cte_auto cte_auto_1
+ Optimizer: Postgres query optimizer
+(12 rows)
+
+-- but with the default frame it needs all the rows: shared
+explain (costs off)
+with c as (select a, b from cte_auto)
+(select count(*) over () r from c limit 1)
+union all
+(select count(*) over () r from c limit 1);
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Append
+   ->  Limit
+         ->  WindowAgg
+               ->  Gather Motion 3:1  (slice1; segments: 3)
+                     ->  Subquery Scan on c
+                           ->  Shared Scan (share slice:id 1:0)
+                                 ->  Seq Scan on cte_auto
+   ->  Limit
+         ->  WindowAgg
+               ->  Gather Motion 3:1  (slice2; segments: 3)
+                     ->  Subquery Scan on c_1
+                           ->  Shared Scan (share slice:id 2:0)
+ Optimizer: Postgres query optimizer
+(13 rows)
+
+with c as (select a, b from cte_auto)
+(select count(*) over () r from c limit 1)
+union all
+(select count(*) over () r from c limit 1);
+  r   
+------
+ 1000
+ 1000
+(2 rows)
+
+-- and so does ntile(), which counts them
+explain (costs off)
+with c as (select a, b from cte_auto)
+(select ntile(2) over () r from c limit 1)
+union all
+(select ntile(2) over () r from c limit 1);
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Append
+   ->  Limit
+         ->  WindowAgg
+               ->  Gather Motion 3:1  (slice1; segments: 3)
+                     ->  Subquery Scan on c
+                           ->  Shared Scan (share slice:id 1:0)
+                                 ->  Seq Scan on cte_auto
+   ->  Limit
+         ->  WindowAgg
+               ->  Gather Motion 3:1  (slice2; segments: 3)
+                     ->  Subquery Scan on c_1
+                           ->  Shared Scan (share slice:id 2:0)
+ Optimizer: Postgres query optimizer
+(13 rows)
+
 -- a shared CTE in a shared CTE: c1 is shared in the plan of c2, which is
 -- shared too
 explain (costs off)
@@ -3331,6 +3442,20 @@ order by 1, 2;
 (12 rows)
 
 drop table cte_outer;
+-- CTEs that each read the previous one twice: looking for outer references in
+-- them must not take exponential time
+set statement_timeout = '10s';
+do $$
+begin
+  execute (
+    select 'explain with c0 as materialized (select a, b from cte_auto)'
+      || string_agg(format(', c%s as materialized (select x.a, y.b from c%s x join c%s y using (a))',
+                           i, i - 1, i - 1), '' order by i)
+      || ', z as (select a, b from c26) select count(*) from z p join z q using (a)'
+    from generate_series(1, 26) i);
+end
+$$;
+reset statement_timeout;
 reset gp_cte_sharing_auto;
 reset gp_cte_sharing;
 reset optimizer;

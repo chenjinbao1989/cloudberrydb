@@ -55,6 +55,7 @@
 #include "partitioning/partprune.h"
 #include "port/pg_bitutils.h"
 #include "rewrite/rewriteManip.h"
+#include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
@@ -3381,6 +3382,73 @@ typedef enum QueryStop
 } QueryStop;
 
 /*
+ * Does a window function in this expression need all the rows of the query
+ * before it can return its first result?
+ *
+ * One with a PARTITION BY needs those of a partition at most. Without it, all
+ * the rows are one partition, and it depends on the function, and for an
+ * aggregate or last_value() on where the frame ends: without an ORDER BY, all
+ * the rows are peers, so the default frame has all of them. row_number() and
+ * the like only look at the rows around the current one, or before it.
+ */
+static bool
+window_func_reads_all_walker(Node *node, PlannerInfo *root)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, WindowFunc))
+	{
+		WindowFunc *wfunc = (WindowFunc *) node;
+		WindowClause *wc = NULL;
+		ListCell   *lc;
+
+		foreach(lc, root->parse->windowClause)
+		{
+			wc = lfirst_node(WindowClause, lc);
+			if (wc->winref == wfunc->winref)
+				break;
+		}
+		if (lc == NULL)			/* shouldn't happen */
+			elog(ERROR, "could not find window clause for winref %u",
+				 wfunc->winref);
+
+		/* window functions can't be nested, so no need to look below */
+		if (wc->partitionClause != NIL)
+			return false;
+
+		switch (wfunc->winfnoid)
+		{
+			case F_ROW_NUMBER:
+			case F_RANK_:
+			case F_DENSE_RANK_:
+			case F_LAG_ANYELEMENT:
+			case F_LAG_ANYELEMENT_INT4:
+			case F_LAG_ANYCOMPATIBLE_INT4_ANYCOMPATIBLE:
+			case F_LEAD_ANYELEMENT:
+			case F_LEAD_ANYELEMENT_INT4:
+			case F_LEAD_ANYCOMPATIBLE_INT4_ANYCOMPATIBLE:
+			case F_FIRST_VALUE:
+			case F_NTH_VALUE:
+				return false;
+			case F_LAST_VALUE:
+				break;
+			default:
+				/* percent_rank(), cume_dist() and ntile() count the rows */
+				if (!wfunc->winagg)
+					return true;
+				break;
+		}
+
+		if (wc->frameOptions & FRAMEOPTION_END_UNBOUNDED_FOLLOWING)
+			return true;
+		return wc->orderClause == NIL &&
+			!(wc->frameOptions & FRAMEOPTION_ROWS);
+	}
+	return expression_tree_walker(node, window_func_reads_all_walker,
+								  (void *) root);
+}
+
+/*
  * With a LIMIT, or as a cursor planned for fast start, only some rows are
  * fetched (root->tuple_fraction > 0). An aggregate without GROUP BY, or a set
  * operation, still needs all the rows below it. So do an ORDER BY, GROUP BY,
@@ -3390,11 +3458,15 @@ typedef enum QueryStop
  * now. If it is not the one of the ORDER BY, e.g. with GROUP BY a ORDER BY
  * count(*), the rows are sorted once more after the grouping, which needs
  * them all.
+ *
+ * Window functions over an empty OVER () need no order at all, but some of
+ * them, e.g. count(*), need all the rows for their first result.
  */
 static QueryStop
 query_can_stop_early(PlannerInfo *root)
 {
 	Query	   *parse = root->parse;
+	bool		window_order = false;
 
 	if (root->tuple_fraction <= 0.0)
 		return QUERY_READS_ALL;
@@ -3402,9 +3474,23 @@ query_can_stop_early(PlannerInfo *root)
 		 parse->groupClause == NIL && parse->groupingSets == NIL) ||
 		parse->setOperations)
 		return QUERY_READS_ALL;
+	if (parse->hasWindowFuncs)
+	{
+		ListCell   *lc;
+
+		if (window_func_reads_all_walker((Node *) root->processed_tlist, root))
+			return QUERY_READS_ALL;
+		foreach(lc, parse->windowClause)
+		{
+			WindowClause *wc = lfirst_node(WindowClause, lc);
+
+			if (wc->partitionClause != NIL || wc->orderClause != NIL)
+				window_order = true;
+		}
+	}
 	if (parse->sortClause == NIL && parse->groupClause == NIL &&
 		parse->groupingSets == NIL && parse->distinctClause == NIL &&
-		!parse->hasWindowFuncs)
+		!window_order)
 		return QUERY_CAN_STOP;
 	if (root->query_pathkeys == NIL ||
 		!pathkeys_contained_in(root->sort_pathkeys, root->query_pathkeys))
@@ -3494,6 +3580,10 @@ cte_ref_has_pushable_quals(RelOptInfo *rel, RangeTblEntry *rte, Query *subquery)
  * Besides its own outer references, those of the CTEs it reads count too, as
  * they end up in its plan. The ones defined inside the CTE query are part of
  * it; the ones defined at its level or above are looked up from 'cteroot'.
+ *
+ * The answer is kept in the CTE's CtePlanInfo: a CTE may be read many times by
+ * the ones after it, and walking it again for each of those references would
+ * take exponential time if they are nested.
  */
 typedef struct
 {
@@ -3501,7 +3591,7 @@ typedef struct
 	Index		depth;			/* 1 in the CTE query itself */
 } cte_outer_refs_context;
 
-static bool cte_has_outer_refs(PlannerInfo *cteroot, CommonTableExpr *cte);
+static bool cte_has_outer_refs(PlannerInfo *cteroot, int ndx);
 
 static bool
 cte_has_outer_refs_walker(Node *node, cte_outer_refs_context *context)
@@ -3541,7 +3631,7 @@ cte_has_outer_refs_walker(Node *node, cte_outer_refs_context *context)
 				CommonTableExpr *cte = (CommonTableExpr *) lfirst(lc);
 
 				if (strcmp(cte->ctename, rte->ctename) == 0)
-					return cte_has_outer_refs(root, cte);
+					return cte_has_outer_refs(root, foreach_current_index(lc));
 			}
 		}
 		return false;			/* allow range_table_walker to continue */
@@ -3560,14 +3650,25 @@ cte_has_outer_refs_walker(Node *node, cte_outer_refs_context *context)
 								  (void *) context);
 }
 
+/* 'ndx' is the CTE's index in the cteList of 'cteroot' */
 static bool
-cte_has_outer_refs(PlannerInfo *cteroot, CommonTableExpr *cte)
+cte_has_outer_refs(PlannerInfo *cteroot, int ndx)
 {
-	cte_outer_refs_context context;
+	CommonTableExpr *cte = list_nth_node(CommonTableExpr,
+										 cteroot->parse->cteList, ndx);
+	CtePlanInfo *cteplaninfo = list_nth(cteroot->list_cteplaninfo, ndx);
 
-	context.cteroot = cteroot;
-	context.depth = 0;
-	return cte_has_outer_refs_walker(cte->ctequery, &context);
+	if (!cteplaninfo->outer_refs_checked)
+	{
+		cte_outer_refs_context context;
+
+		context.cteroot = cteroot;
+		context.depth = 0;
+		cteplaninfo->has_outer_refs =
+			cte_has_outer_refs_walker(cte->ctequery, &context);
+		cteplaninfo->outer_refs_checked = true;
+	}
+	return cteplaninfo->has_outer_refs;
 }
 
 /*
@@ -4004,7 +4105,7 @@ set_cte_pathlist(PlannerInfo *root, RelOptInfo *rel, RangeTblEntry *rte)
 				if (gp_cte_sharing_combine_quals &&
 					(cteplaninfo->subroot == NULL ||
 					 cteplaninfo->combined_quals_root == root) &&
-					!cte_has_outer_refs(cteroot, cte))
+					!cte_has_outer_refs(cteroot, planinfo_id))
 					combined_quals = combine_cte_ref_quals(root, cteroot, cte,
 														   subquery, rel->relid);
 				if (combined_quals != NIL)
@@ -4018,7 +4119,7 @@ set_cte_pathlist(PlannerInfo *root, RelOptInfo *rel, RangeTblEntry *rte)
 				cte->cterefcount > 1 && !contain_volatile_function &&
 				!cte->cterecursive && subquery->commandType == CMD_SELECT &&
 				cteplaninfo->combined_quals_root == NULL &&
-				!cte_has_outer_refs(cteroot, cte))
+				!cte_has_outer_refs(cteroot, planinfo_id))
 			{
 				int			nrefs;
 				int			nshare;

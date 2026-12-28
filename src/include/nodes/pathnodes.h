@@ -732,6 +732,13 @@ typedef struct CtePlanInfo
 	 * were filtered out (see combine_cte_ref_quals()).
 	 */
 	PlannerInfo *combined_quals_root;
+
+	/*
+	 * GPDB: does the CTE depend on query levels above it? Valid only if
+	 * 'outer_refs_checked' (see cte_has_outer_refs()).
+	 */
+	bool		outer_refs_checked;
+	bool		has_outer_refs;
 } CtePlanInfo;
 
 /*
